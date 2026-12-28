@@ -11,6 +11,10 @@ use clap::Parser;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
+/// 构建标记：用于在日志中确认部署的二进制是否包含最新修复。
+/// 每次发布修复时更新，启动日志会打印该标记。
+pub const BUILD_TAG: &str = "refer-blind-transfer-fix-2026-12-29-r6";
+
 /// 鸣鹤 SIP 语音服务器命令行参数
 #[derive(Parser, Debug)]
 #[command(name = "minghe")]
@@ -53,6 +57,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 打印启动横幅
     print_banner();
+    tracing::info!(
+        "构建标记: {} (version {})",
+        BUILD_TAG,
+        env!("CARGO_PKG_VERSION")
+    );
 
     // 加载配置
     tracing::info!("正在加载配置文件: {}", cli.config);

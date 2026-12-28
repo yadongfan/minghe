@@ -44,6 +44,10 @@ pub struct MediaRelayManager {
     sessions: Mutex<HashMap<String, RelaySession>>,
     /// 中继任务停止信号 (session_id -> sender)
     shutdown_senders: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// 中继任务退出完成信号 (session_id -> receiver)，携带中继退出时已学习到的
+    /// 远端媒体地址 (主叫侧, 被叫侧)；供盲转切换被叫侧时等待端口释放并沿用
+    /// 主叫侧已学习到的 NAT 地址。
+    completion_waiters: Mutex<HashMap<String, tokio::sync::oneshot::Receiver<LearnedAddrs>>>,
 }
 
 impl MediaRelayManager {
@@ -62,6 +66,7 @@ impl MediaRelayManager {
             media_addr,
             sessions: Mutex::new(HashMap::new()),
             shutdown_senders: Mutex::new(HashMap::new()),
+            completion_waiters: Mutex::new(HashMap::new()),
         }
     }
 
@@ -136,6 +141,8 @@ impl MediaRelayManager {
                 tracing::debug!("已发送中继停止信号: {}", session_id);
             }
         }
+        // 丢弃退出等待器，避免已清理会话残留
+        self.completion_waiters.lock().unwrap().remove(session_id);
 
         let mut sessions = self.sessions.lock().unwrap();
         let session = sessions.remove(session_id);
@@ -149,6 +156,32 @@ impl MediaRelayManager {
     pub fn register_shutdown(&self, session_id: &str, tx: watch::Sender<bool>) {
         let mut senders = self.shutdown_senders.lock().unwrap();
         senders.insert(session_id.to_string(), tx);
+    }
+
+    /// 注册中继任务退出完成信号（配合 stop_session_and_wait 等待 UDP 端口释放）
+    pub fn register_completion(&self, session_id: &str, rx: tokio::sync::oneshot::Receiver<LearnedAddrs>) {
+        let mut waiters = self.completion_waiters.lock().unwrap();
+        waiters.insert(session_id.to_string(), rx);
+    }
+
+    /// 停止指定会话的中继任务并等待其真正退出（释放 UDP 端口）。
+    /// 盲转成功切换被叫侧时复用原端口，必须先等旧任务退出再重新绑定，否则会端口冲突。
+    /// 返回旧中继退出时已学习到的 (主叫侧远端地址, 被叫侧远端地址)。
+    pub async fn stop_session_and_wait(&self, session_id: &str) -> Option<LearnedAddrs> {
+        {
+            let mut senders = self.shutdown_senders.lock().unwrap();
+            if let Some(tx) = senders.remove(session_id) {
+                let _ = tx.send(true);
+            }
+        }
+        self.sessions.lock().unwrap().remove(session_id);
+        let rx = self.completion_waiters.lock().unwrap().remove(session_id);
+        if let Some(rx) = rx {
+            if let Ok(Ok(addrs)) = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+                return Some(addrs);
+            }
+        }
+        None
     }
 
     /// 获取中继会话
@@ -169,6 +202,9 @@ impl MediaRelayManager {
     }
 }
 
+/// 中继退出时回报的已学习远端媒体地址：(主叫侧, 被叫侧)
+pub type LearnedAddrs = (Option<SocketAddr>, Option<SocketAddr>);
+
 /// 运行 SRTP B2BUA 媒体中继
 ///
 /// 为指定的呼叫建立两个 UDP socket，双向中继 SRTP 数据包。
@@ -187,18 +223,36 @@ pub async fn run_relay(
     caller_initial_addr: Option<SocketAddr>,
     callee_initial_addr: Option<SocketAddr>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ready_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+) -> Result<LearnedAddrs, Box<dyn std::error::Error + Send + Sync>> {
     // 绑定两个 UDP socket
     // 使用 0.0.0.0 监听所有接口（Docker 容器内 media_addr 是宿主机 IP，不可直接绑定）
     let caller_bind = format!("0.0.0.0:{}", caller_port);
     let callee_bind = format!("0.0.0.0:{}", callee_port);
 
-    let caller_socket = UdpSocket::bind(&caller_bind)
-        .await
-        .map_err(|e| format!("无法绑定主叫侧 UDP 端口 {}: {}", caller_bind, e))?;
-    let callee_socket = UdpSocket::bind(&callee_bind)
-        .await
-        .map_err(|e| format!("无法绑定被叫侧 UDP 端口 {}: {}", callee_bind, e))?;
+    let caller_socket = match UdpSocket::bind(&caller_bind).await {
+        Ok(socket) => socket,
+        Err(e) => {
+            let msg = format!("无法绑定主叫侧 UDP 端口 {}: {}", caller_bind, e);
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(Err(msg.clone()));
+            }
+            return Err(msg.into());
+        }
+    };
+    let callee_socket = match UdpSocket::bind(&callee_bind).await {
+        Ok(socket) => socket,
+        Err(e) => {
+            let msg = format!("无法绑定被叫侧 UDP 端口 {}: {}", callee_bind, e);
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(Err(msg.clone()));
+            }
+            return Err(msg.into());
+        }
+    };
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(Ok(()));
+    }
 
     tracing::info!(
         "RTP/SRTP 媒体中继已启动: {} (主叫侧) <-> {} (被叫侧), Call-ID={}",
@@ -220,6 +274,12 @@ pub async fn run_relay(
     // 共享的远端地址：优先使用 SDP 中声明的地址，收到实际 UDP 包后更新为源地址。
     let caller_remote = std::sync::Arc::new(tokio::sync::Mutex::new(caller_initial_addr));
     let callee_remote = std::sync::Arc::new(tokio::sync::Mutex::new(callee_initial_addr));
+    tracing::info!(
+        "[{}] 中继初始远端地址: 主叫侧={:?}, 被叫侧={:?}",
+        call_id,
+        caller_initial_addr,
+        callee_initial_addr
+    );
 
     let call_id_str = call_id.to_string();
 
@@ -242,7 +302,31 @@ pub async fn run_relay(
                     if n == 0 {
                         continue;
                     }
-                    // 锁定主叫方地址：以首个实际收到的 RTP 源地址为准，之后拒绝来源变更。
+                    let packet = &buf[..n];
+                    // SRTP 模式：先解密认证，认证成功后才学习/锁定对端地址。
+                    // 盲转切换被叫时旧被叫可能仍向被叫端口发送 RTP（使用旧密钥）；
+                    // 若在认证前就锁定地址，会把新被叫的媒体地址错锁成旧被叫地址，
+                    // 导致主叫 -> 新被叫方向的媒体全部发往旧地址（新被叫听不到主叫）。
+                    let rtp = match decrypt_caller.as_mut() {
+                        Some(decrypt) => match decrypt.unprotect_rtp(packet) {
+                            Ok(rtp) => rtp,
+                            Err(e) => {
+                                tracing::debug!(
+                                    "[{}] 主叫侧 SRTP 解密失败（忽略未认证源 {}）: {}, {}",
+                                    cid1,
+                                    addr,
+                                    e,
+                                    describe_rtp_like_packet(packet)
+                                );
+                                continue;
+                            }
+                        },
+                        None => {
+                            tracing::debug!("[{}] 缺少 SRTP crypto，丢弃主叫侧媒体包", cid1);
+                            continue;
+                        }
+                    };
+                    // 锁定主叫方地址：以首个通过 SRTP 认证的 RTP 源地址为准，之后不再变更。
                     // SDP 地址可能因 NAT 不可达，因此即使 SDP 已给出地址也要用实际源地址修正一次。
                     if !caller_addr_locked {
                         let mut remote = cr1.lock().await;
@@ -263,39 +347,31 @@ pub async fn run_relay(
                         *remote = Some(addr);
                         caller_addr_locked = true;
                     }
-                    // SRTP 模式：解密 → 重加密
+                    {
+                        let callee_now = *cr2.lock().await;
+                        if callee_now == Some(addr) {
+                            tracing::warn!(
+                                "[{}] 主叫侧与被叫侧远端地址相同 ({}), 媒体可能回环",
+                                cid1,
+                                addr
+                            );
+                        }
+                    }
+                    // 如果被叫地址未知，暂时丢弃包（等待被叫包或 SDP 地址）
                     let callee_addr = {
                         let remote = cr2.lock().await;
                         *remote
                     };
-                    if let Some(dest) = callee_addr {
-                        let packet = &buf[..n];
-                        let outbound = match (decrypt_caller.as_mut(), encrypt_callee.as_mut()) {
-                            (Some(decrypt), Some(encrypt)) => match decrypt.unprotect_rtp(packet) {
-                                Ok(rtp) => match encrypt.protect_rtp(&rtp) {
-                                    Ok(srtp) => Some(srtp),
-                                    Err(e) => {
-                                        tracing::debug!("[{}] 主叫侧重加密失败: {}", cid1, e);
-                                        None
-                                    }
-                                },
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "[{}] 主叫侧 SRTP 解密失败: {}, {}",
-                                        cid1,
-                                        e,
-                                        describe_rtp_like_packet(packet)
-                                    );
-                                    None
-                                }
-                            },
-                            _ => {
-                                tracing::debug!("[{}] 缺少 SRTP crypto，丢弃主叫侧媒体包", cid1);
-                                None
-                            }
-                        };
-                        if let Some(outbound) = outbound {
-                            if let Err(e) = cs2.send_to(&outbound, dest).await {
+                    let Some(dest) = callee_addr else {
+                        continue;
+                    };
+                    let Some(encrypt) = encrypt_callee.as_mut() else {
+                        tracing::debug!("[{}] 缺少被叫侧 SRTP crypto，丢弃主叫侧媒体包", cid1);
+                        continue;
+                    };
+                    match encrypt.protect_rtp(&rtp) {
+                        Ok(srtp) => {
+                            if let Err(e) = cs2.send_to(&srtp, dest).await {
                                 tracing::debug!("转发到被叫失败: {}", e);
                             } else if !logged_first_forward {
                                 tracing::info!(
@@ -306,8 +382,10 @@ pub async fn run_relay(
                                 logged_first_forward = true;
                             }
                         }
+                        Err(e) => {
+                            tracing::debug!("[{}] 主叫侧重加密失败: {}", cid1, e);
+                        }
                     }
-                    // 如果被叫地址未知，暂时丢弃包（等待被叫包或 SDP 地址）
                 }
                 Err(e) => {
                     tracing::debug!("[{}] 主叫侧 UDP 读取错误: {}", cid1, e);
@@ -336,7 +414,29 @@ pub async fn run_relay(
                     if n == 0 {
                         continue;
                     }
-                    // 锁定被叫方地址：以首个实际收到的 RTP 源地址为准，之后拒绝来源变更。
+                    let packet = &buf[..n];
+                    // 先解密认证，认证成功后才学习/锁定被叫方地址：
+                    // 盲转后旧被叫的残余 RTP（旧密钥）不能把新被叫地址锁成旧地址。
+                    let rtp = match decrypt_callee.as_mut() {
+                        Some(decrypt) => match decrypt.unprotect_rtp(packet) {
+                            Ok(rtp) => rtp,
+                            Err(e) => {
+                                tracing::debug!(
+                                    "[{}] 被叫侧 SRTP 解密失败（忽略未认证源 {}）: {}, {}",
+                                    cid2,
+                                    addr,
+                                    e,
+                                    describe_rtp_like_packet(packet)
+                                );
+                                continue;
+                            }
+                        },
+                        None => {
+                            tracing::debug!("[{}] 缺少 SRTP crypto，丢弃被叫侧媒体包", cid2);
+                            continue;
+                        }
+                    };
+                    // 锁定被叫方地址：以首个通过 SRTP 认证的 RTP 源地址为准，之后不再变更。
                     // SDP 地址可能因 NAT 不可达，因此即使 SDP 已给出地址也要用实际源地址修正一次。
                     if !callee_addr_locked {
                         let mut remote = cr3.lock().await;
@@ -357,39 +457,30 @@ pub async fn run_relay(
                         *remote = Some(addr);
                         callee_addr_locked = true;
                     }
-                    // SRTP 模式：解密 → 重加密
+                    {
+                        let caller_now = *cr4.lock().await;
+                        if caller_now == Some(addr) {
+                            tracing::warn!(
+                                "[{}] 被叫侧与主叫侧远端地址相同 ({}), 媒体可能回环",
+                                cid2,
+                                addr
+                            );
+                        }
+                    }
                     let caller_addr = {
                         let remote = cr4.lock().await;
                         *remote
                     };
-                    if let Some(dest) = caller_addr {
-                        let packet = &buf[..n];
-                        let outbound = match (decrypt_callee.as_mut(), encrypt_caller.as_mut()) {
-                            (Some(decrypt), Some(encrypt)) => match decrypt.unprotect_rtp(packet) {
-                                Ok(rtp) => match encrypt.protect_rtp(&rtp) {
-                                    Ok(srtp) => Some(srtp),
-                                    Err(e) => {
-                                        tracing::debug!("[{}] 被叫侧重加密失败: {}", cid2, e);
-                                        None
-                                    }
-                                },
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "[{}] 被叫侧 SRTP 解密失败: {}, {}",
-                                        cid2,
-                                        e,
-                                        describe_rtp_like_packet(packet)
-                                    );
-                                    None
-                                }
-                            },
-                            _ => {
-                                tracing::debug!("[{}] 缺少 SRTP crypto，丢弃被叫侧媒体包", cid2);
-                                None
-                            }
-                        };
-                        if let Some(outbound) = outbound {
-                            if let Err(e) = cs4.send_to(&outbound, dest).await {
+                    let Some(dest) = caller_addr else {
+                        continue;
+                    };
+                    let Some(encrypt) = encrypt_caller.as_mut() else {
+                        tracing::debug!("[{}] 缺少主叫侧 SRTP crypto，丢弃被叫侧媒体包", cid2);
+                        continue;
+                    };
+                    match encrypt.protect_rtp(&rtp) {
+                        Ok(srtp) => {
+                            if let Err(e) = cs4.send_to(&srtp, dest).await {
                                 tracing::debug!("转发到主叫失败: {}", e);
                             } else if !logged_first_forward {
                                 tracing::info!(
@@ -399,6 +490,9 @@ pub async fn run_relay(
                                 );
                                 logged_first_forward = true;
                             }
+                        }
+                        Err(e) => {
+                            tracing::debug!("[{}] 被叫侧重加密失败: {}", cid2, e);
                         }
                     }
                 }
@@ -419,9 +513,14 @@ pub async fn run_relay(
 
     task1.abort();
     task2.abort();
+    // 等待两个子任务真正退出，确保 socket 在返回前释放
+    let _ = task1.await;
+    let _ = task2.await;
 
+    let caller_addr = *caller_remote.lock().await;
+    let callee_addr = *callee_remote.lock().await;
     tracing::info!("媒体中继已停止: Call-ID={}", call_id_str);
-    Ok(())
+    Ok((caller_addr, callee_addr))
 }
 
 fn describe_rtp_like_packet(packet: &[u8]) -> String {
@@ -445,4 +544,170 @@ fn describe_rtp_like_packet(packet: &[u8]) -> String {
         sequence,
         ssrc
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn rtp_packet(seq: u16, ssrc: u32, payload: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.push(0x80);
+        p.push(0x00);
+        p.extend_from_slice(&seq.to_be_bytes());
+        p.extend_from_slice(&(seq as u32 * 160).to_be_bytes());
+        p.extend_from_slice(&ssrc.to_be_bytes());
+        p.extend_from_slice(payload);
+        p
+    }
+
+    fn same_key_suite(key: &SrtpCryptoSuite) -> SrtpCryptoSuite {
+        SrtpCryptoSuite::from_sdes_with_suite(key.suite(), &key.to_sdes_key()).unwrap()
+    }
+
+    fn free_udp_ports() -> (u16, u16) {
+        let s1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let s2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        (
+            s1.local_addr().unwrap().port(),
+            s2.local_addr().unwrap().port(),
+        )
+    }
+
+    /// 盲转时旧被叫（旧密钥）的残余 RTP 可能先到达新启动的媒体中继。
+    /// 未通过 SRTP 认证的源地址不能锁定被叫媒体地址，否则主叫 -> 新被叫的
+    /// 媒体会全部发往旧被叫地址，表现为"新被叫听不到主叫"。
+    #[tokio::test]
+    async fn unauthenticated_old_callee_packet_does_not_hijack_new_callee_address() {
+        let (caller_port, callee_port) = free_udp_ports();
+        let caller_key = SrtpCryptoSuite::new();
+        let new_callee_key = SrtpCryptoSuite::new();
+        let old_callee_key = SrtpCryptoSuite::new();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let relay_task = tokio::spawn(run_relay(
+            "transfer-media-test",
+            "127.0.0.1",
+            caller_port,
+            callee_port,
+            Some(same_key_suite(&caller_key)),
+            Some(same_key_suite(&new_callee_key)),
+            Some(same_key_suite(&new_callee_key)),
+            Some(same_key_suite(&caller_key)),
+            None,
+            None,
+            shutdown_rx,
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let caller_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let old_callee_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new_callee_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_caller: SocketAddr = format!("127.0.0.1:{}", caller_port).parse().unwrap();
+        let relay_callee: SocketAddr = format!("127.0.0.1:{}", callee_port).parse().unwrap();
+
+        // 1) 旧被叫 B 的残余 RTP（旧密钥）先到被叫端口
+        let mut old_send = same_key_suite(&old_callee_key);
+        let old_pkt = old_send
+            .protect_rtp(&rtp_packet(1, 0x0b0b_0b0b, b"old-callee"))
+            .unwrap();
+        old_callee_sock.send_to(&old_pkt, relay_callee).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 2) 新被叫 C 用新密钥发包：认证成功后才锁定 C 的地址
+        let mut c_send = same_key_suite(&new_callee_key);
+        let c_rtp = rtp_packet(10, 0x0c0c_0c0c, b"new-callee");
+        let c_pkt = c_send.protect_rtp(&c_rtp).unwrap();
+        new_callee_sock.send_to(&c_pkt, relay_callee).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 3) 主叫 A 发媒体：必须转发给 C（而不是被旧被叫 B 抢先锁定的地址）
+        let mut a_send = same_key_suite(&caller_key);
+        let a_rtp = rtp_packet(20, 0x0a0a_0a0a, b"caller-audio");
+        let a_pkt = a_send.protect_rtp(&a_rtp).unwrap();
+        caller_sock.send_to(&a_pkt, relay_caller).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), new_callee_sock.recv_from(&mut buf))
+            .await
+            .expect("新被叫 C 应收到主叫 A 的媒体")
+            .unwrap();
+        let mut c_recv = same_key_suite(&new_callee_key);
+        let got = c_recv.unprotect_rtp(&buf[..n]).unwrap();
+        assert_eq!(got, a_rtp);
+
+        // 4) C 再发一包：应转发给 A
+        let c_rtp2 = rtp_packet(11, 0x0c0c_0c0c, b"new-callee-2");
+        let c_pkt2 = c_send.protect_rtp(&c_rtp2).unwrap();
+        new_callee_sock.send_to(&c_pkt2, relay_callee).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), caller_sock.recv_from(&mut buf))
+            .await
+            .expect("主叫 A 应收到新被叫 C 的媒体")
+            .unwrap();
+        let mut a_recv = same_key_suite(&caller_key);
+        assert_eq!(a_recv.unprotect_rtp(&buf[..n]).unwrap(), c_rtp2);
+
+        // 5) 旧被叫 B 不应收到任何转发媒体
+        let mut old_buf = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(150),
+                old_callee_sock.recv_from(&mut old_buf)
+            )
+            .await
+            .is_err(),
+            "旧被叫 B 不应收到主叫发往新被叫的媒体"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = relay_task.await;
+    }
+
+    /// 中继退出时应回报已学习到的远端媒体地址，供盲转重启时沿用主叫 NAT 地址。
+    #[tokio::test]
+    async fn run_relay_reports_learned_remote_addresses() {
+        let (caller_port, callee_port) = free_udp_ports();
+        let caller_key = SrtpCryptoSuite::new();
+        let callee_key = SrtpCryptoSuite::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let relay_task = tokio::spawn(run_relay(
+            "learned-addr-test",
+            "127.0.0.1",
+            caller_port,
+            callee_port,
+            Some(same_key_suite(&caller_key)),
+            Some(same_key_suite(&callee_key)),
+            Some(same_key_suite(&callee_key)),
+            Some(same_key_suite(&caller_key)),
+            Some("192.0.2.1:40000".parse().unwrap()),
+            Some("192.0.2.2:40002".parse().unwrap()),
+            shutdown_rx,
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let caller_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let callee_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_caller: SocketAddr = format!("127.0.0.1:{}", caller_port).parse().unwrap();
+        let relay_callee: SocketAddr = format!("127.0.0.1:{}", callee_port).parse().unwrap();
+
+        let mut a_send = same_key_suite(&caller_key);
+        let a_pkt = a_send
+            .protect_rtp(&rtp_packet(1, 0x0a0a_0a0a, b"a"))
+            .unwrap();
+        caller_sock.send_to(&a_pkt, relay_caller).await.unwrap();
+        let mut c_send = same_key_suite(&callee_key);
+        let c_pkt = c_send
+            .protect_rtp(&rtp_packet(1, 0x0c0c_0c0c, b"c"))
+            .unwrap();
+        callee_sock.send_to(&c_pkt, relay_callee).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let _ = shutdown_tx.send(true);
+        let (caller_addr, callee_addr) = relay_task.await.unwrap().unwrap();
+        assert_eq!(caller_addr, Some(caller_sock.local_addr().unwrap()));
+        assert_eq!(callee_addr, Some(callee_sock.local_addr().unwrap()));
+    }
 }

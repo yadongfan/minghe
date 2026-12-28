@@ -14,6 +14,7 @@ use rand::RngCore;
 use sha1::Sha1;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 /// HMAC-SHA1 类型别名
 type HmacSha1 = Hmac<Sha1>;
@@ -160,8 +161,11 @@ pub struct SrtpCryptoSuite {
     session_salt: [u8; SESSION_SALT_LEN],
     /// 会话认证密钥（从主密钥派生）
     session_auth_key: [u8; SESSION_AUTH_KEY_LEN],
-    /// 每个 SSRC 的 ROC 状态
-    stream_states: HashMap<u32, SrtpStreamState>,
+    /// 每个 SSRC 的 ROC 状态。
+    /// 使用 Arc<Mutex<..>> 使 `Clone` 出来的实例共享流状态：盲转重启媒体中继时，
+    /// 从 CallInfo 克隆出的 crypto 必须延续原 SSRC 的 ROC / 最高序号，
+    /// 否则序号回绕后的 SRTP 包会因 ROC 不一致而认证失败。
+    stream_states: Arc<Mutex<HashMap<u32, SrtpStreamState>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -193,7 +197,7 @@ impl SrtpCryptoSuite {
             session_key: [0u8; SESSION_KEY_LEN],
             session_salt: [0u8; SESSION_SALT_LEN],
             session_auth_key: [0u8; SESSION_AUTH_KEY_LEN],
-            stream_states: HashMap::new(),
+            stream_states: Arc::new(Mutex::new(HashMap::new())),
         };
         suite_inst.derive_session_keys();
         suite_inst
@@ -236,7 +240,7 @@ impl SrtpCryptoSuite {
             session_key: [0u8; SESSION_KEY_LEN],
             session_salt: [0u8; SESSION_SALT_LEN],
             session_auth_key: [0u8; SESSION_AUTH_KEY_LEN],
-            stream_states: HashMap::new(),
+            stream_states: Arc::new(Mutex::new(HashMap::new())),
         };
         suite_inst.derive_session_keys();
         Ok(suite_inst)
@@ -422,8 +426,8 @@ impl SrtpCryptoSuite {
 
         // 计算 packet index = ROC * 65536 + seq
         let roc = {
-            let state = self.stream_state_mut(header.ssrc);
-            estimate_roc(*state, header.sequence_number)
+            let state = self.stream_state(header.ssrc);
+            estimate_roc(state, header.sequence_number)
         };
         let packet_index: u64 = (roc as u64) * 65536 + header.sequence_number as u64;
 
@@ -459,8 +463,7 @@ impl SrtpCryptoSuite {
             }
         };
 
-        let state = self.stream_state_mut(header.ssrc);
-        update_stream_state_after_success(state, header.sequence_number, roc);
+        self.update_stream_state(header.ssrc, header.sequence_number, roc);
 
         Ok(srtp_packet)
     }
@@ -498,8 +501,8 @@ impl SrtpCryptoSuite {
         }
 
         let roc = {
-            let state = self.stream_state_mut(header.ssrc);
-            estimate_roc(*state, header.sequence_number)
+            let state = self.stream_state(header.ssrc);
+            estimate_roc(state, header.sequence_number)
         };
 
         let rtp_packet = match self.suite {
@@ -545,8 +548,7 @@ impl SrtpCryptoSuite {
             }
         };
 
-        let state = self.stream_state_mut(header.ssrc);
-        update_stream_state_after_success(state, header.sequence_number, roc);
+        self.update_stream_state(header.ssrc, header.sequence_number, roc);
 
         Ok(rtp_packet)
     }
@@ -681,8 +683,18 @@ impl SrtpCryptoSuite {
         tag
     }
 
-    fn stream_state_mut(&mut self, ssrc: u32) -> &mut SrtpStreamState {
-        self.stream_states.entry(ssrc).or_default()
+    /// 读取某个 SSRC 的流状态快照（不存在时返回默认 ROC=0）。
+    /// 仅在认证成功后才更新状态，避免未认证包在状态表中插入条目。
+    fn stream_state(&self, ssrc: u32) -> SrtpStreamState {
+        let states = self.stream_states.lock().unwrap();
+        states.get(&ssrc).copied().unwrap_or_default()
+    }
+
+    /// 在 SRTP 认证/加密成功后更新某个 SSRC 的流状态。
+    fn update_stream_state(&self, ssrc: u32, sequence: u16, roc: u32) {
+        let mut states = self.stream_states.lock().unwrap();
+        let state = states.entry(ssrc).or_default();
+        update_stream_state_after_success(state, sequence, roc);
     }
 }
 
@@ -730,7 +742,7 @@ impl fmt::Debug for SrtpCryptoSuite {
         f.debug_struct("SrtpCryptoSuite")
             .field("suite", &self.suite)
             .field("master_key", &"[REDACTED]")
-            .field("stream_states", &self.stream_states.len())
+            .field("stream_states", &self.stream_states.lock().unwrap().len())
             .finish()
     }
 }
@@ -1112,7 +1124,7 @@ mod tests {
             session_key: [0u8; SESSION_KEY_LEN],
             session_salt: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
             session_auth_key: [0u8; SESSION_AUTH_KEY_LEN],
-            stream_states: HashMap::new(),
+            stream_states: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let ssrc = 0x11223344u32;
@@ -1156,7 +1168,7 @@ mod tests {
             session_key: [0u8; SESSION_KEY_LEN],
             session_salt: [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0, 0],
             session_auth_key: [0u8; SESSION_AUTH_KEY_LEN],
-            stream_states: HashMap::new(),
+            stream_states: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let ssrc = 0xDEADBEEFu32;
@@ -1203,7 +1215,7 @@ mod tests {
             session_key: [0u8; SESSION_KEY_LEN],
             session_salt: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
             session_auth_key: [0u8; SESSION_AUTH_KEY_LEN],
-            stream_states: HashMap::new(),
+            stream_states: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let ssrc = 0x11223344u32;
@@ -1246,7 +1258,7 @@ mod tests {
             session_key: [0u8; SESSION_KEY_LEN],
             session_salt: [0u8; SESSION_SALT_LEN],
             session_auth_key: [0u8; SESSION_AUTH_KEY_LEN],
-            stream_states: HashMap::new(),
+            stream_states: Arc::new(Mutex::new(HashMap::new())),
         };
         suite.derive_session_keys();
 
@@ -1269,7 +1281,7 @@ mod tests {
             session_key: [0u8; SESSION_KEY_LEN],
             session_salt: [0u8; SESSION_SALT_LEN],
             session_auth_key: [0u8; SESSION_AUTH_KEY_LEN],
-            stream_states: HashMap::new(),
+            stream_states: Arc::new(Mutex::new(HashMap::new())),
         };
         suite.derive_session_keys();
 
@@ -1390,5 +1402,26 @@ mod tests {
             receiver.unprotect_rtp(&new_stream_srtp).unwrap(),
             new_stream_rtp
         );
+    }
+
+    /// 盲转重启媒体中继时会从 CallInfo 重新克隆 crypto；
+    /// 克隆体必须共享原 SSRC 的 ROC 状态，否则序号回绕后的包认证失败。
+    #[test]
+    fn test_cloned_suite_preserves_roc_state_across_relay_restart() {
+        let mut sender = SrtpCryptoSuite::new();
+        let mut receiver = suite_with_same_key_as(&sender);
+        let ssrc = 0x33333333;
+
+        for sequence in [65534u16, 65535, 0, 1] {
+            let rtp = make_rtp_packet(ssrc, sequence, b"before transfer");
+            let srtp = sender.protect_rtp(&rtp).unwrap();
+            assert_eq!(receiver.unprotect_rtp(&srtp).unwrap(), rtp);
+        }
+
+        // 模拟 relay 重启：克隆出的新 crypto 实例必须延续 ROC=1 的状态
+        let mut restarted = receiver.clone();
+        let rtp = make_rtp_packet(ssrc, 2, b"after transfer");
+        let srtp = sender.protect_rtp(&rtp).unwrap();
+        assert_eq!(restarted.unprotect_rtp(&srtp).unwrap(), rtp);
     }
 }

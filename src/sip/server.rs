@@ -510,6 +510,26 @@ async fn process_sip_message(
                     tracing::error!("发送 CANCEL 响应失败 ({}): {}", peer_addr, e);
                 }
             }
+            "REFER" => {
+                // 盲转：REFER 仅接受已认证连接（或对话 tag 校验）的请求；
+                // 先回 202 Accepted，再启动向目标分机的新被叫 leg（NOTIFY 100 + INVITE）。
+                let from_ext = state
+                    .get_connection_extension(&peer_addr)
+                    .unwrap_or_default();
+                let (response, leg_call_id) =
+                    state.router.handle_refer(msg_text, &from_ext).await;
+                let accepted = parser::extract_status_code(
+                    std::str::from_utf8(&response).unwrap_or(""),
+                ) == Some(202);
+                if let Err(e) = sink.send(response).await {
+                    tracing::error!("发送 REFER 响应失败 ({}): {}", peer_addr, e);
+                }
+                if accepted {
+                    if let Some(leg_call_id) = leg_call_id {
+                        state.router.begin_refer_transfer(&leg_call_id).await;
+                    }
+                }
+            }
             "MESSAGE" => {
                 // 即时消息：主叫分机号取自连接认证的分机（不信任 From 头）
                 let from_ext = state
@@ -529,7 +549,7 @@ async fn process_sip_message(
                     &[
                         (
                             "Allow",
-                            "INVITE, ACK, BYE, CANCEL, REGISTER, OPTIONS, MESSAGE",
+                            "INVITE, ACK, BYE, CANCEL, REGISTER, OPTIONS, MESSAGE, REFER",
                         ),
                         ("Accept", "application/sdp"),
                     ],

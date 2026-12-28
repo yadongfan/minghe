@@ -1,4 +1,4 @@
-﻿//! SIP 注册服务模块
+//! SIP 注册服务模块
 //!
 //! 管理分机的注册状态，实现 SIP Digest 认证。
 //! 支持 REGISTER 请求的完整处理流程：认证挑战 → 验证 → 注册/注销。
@@ -446,19 +446,20 @@ impl RegistrarService {
 
                 // nonce 校验：必须由本服务签发、未过期、来源 IP 一致、nc 递增。
                 // 阻断三类重放：伪造/过期 nonce、跨来源重放（攻击者地址重放嗅探包）、
-                // 同 IP 内的序列号回退重放。校验失败说明请求异常（伪造/重放/过期），
-                // 计入该 IP 失败以配合 IP 封锁兜底，并重新发起挑战。
+                // 同 IP 内的序列号回退重放。
+                // 注意：nonce 过期/失效是正常客户端重连（例如 TLS 断开后重注册）或
+                // 服务重启后的常见现象，只重新发起 401 挑战，不计入 IP 失败计数，
+                // 否则共享出口/NAT 后的合法用户几次重连就会被永久封锁。
                 let nc_val = params
                     .nc
                     .as_deref()
                     .and_then(|s| u64::from_str_radix(s, 16).ok());
-                if !self.validate_nonce(&params.nonce, &ip, nc_val, params.qop.as_deref()) {
-                    tracing::warn!(
+                if !self.check_nonce(&params.nonce, &ip, nc_val, params.qop.as_deref()) {
+                    tracing::info!(
                         ip = %ip,
-                        "Digest nonce 无效（可能过期/伪造/跨来源重放），向分机 {} 重新发起挑战",
+                        "Digest nonce 无效或已过期（可能客户端重连/服务重启/跨来源），向分机 {} 重新发起挑战",
                         extension
                     );
-                    self.record_failure(&ip);
                     return self.digest_challenge(request_text, &extension, &ip);
                 }
 
@@ -486,6 +487,8 @@ impl RegistrarService {
 
                 // 认证成功
                 tracing::info!(ip = %ip, "分机 {} 认证成功", extension);
+                // Digest 验证通过后才提交 nc，避免错误凭证提前推进序号烧毁 nonce
+                self.commit_nonce_nc(&params.nonce, nc_val, params.qop.as_deref());
                 // 成功清除该 IP 的失败计数，避免历史偶发失败累计到封锁阈值
                 self.clear_failures(&ip);
 
@@ -584,7 +587,7 @@ impl RegistrarService {
         )
     }
 
-    /// 校验客户端回传的 Digest nonce 是否有效（防重放）：
+    /// 校验客户端回传的 Digest nonce 是否有效（防重放，不修改 `max_nc`）：
     ///
     /// - 必须由本服务签发且未过期 → 阻断伪造 nonce 与过期重放；
     /// - 来源 IP 必须与签发时一致 → 阻断"攻击者从自身地址重放嗅探到的合法认证包"
@@ -592,7 +595,9 @@ impl RegistrarService {
     /// - `qop=auth` 时 `nc` 必须严格递增 → 阻断同 IP 内对同一 nonce 的序列号回退重放。
     ///
     /// 校验失败返回 `false`，调用方应重新发起 401 挑战（无效 nonce 无法通过认证）。
-    fn validate_nonce(&self, nonce: &str, ip: &str, nc: Option<u64>, qop: Option<&str>) -> bool {
+    /// `max_nc` 的提交由 [Self::commit_nonce_nc] 在 Digest 验证成功后执行，
+    /// 防止认证失败的请求提前推进序号、把合法客户端的 nonce 烧毁。
+    fn check_nonce(&self, nonce: &str, ip: &str, nc: Option<u64>, qop: Option<&str>) -> bool {
         let now = now_secs();
         let mut nonces = self.issued_nonces.write().unwrap();
 
@@ -615,13 +620,28 @@ impl RegistrarService {
         // qop=auth 时校验 nc 严格递增（阻断同 IP 内的序列号回退重放）
         if qop == Some("auth") {
             let nc = nc.unwrap_or(0);
-            let entry = nonces.get_mut(nonce).expect("nonce 上一步已确认存在");
+            let entry = nonces.get(nonce).expect("nonce 上一步已确认存在");
             if nc <= entry.max_nc {
                 return false;
             }
-            entry.max_nc = nc;
         }
         true
+    }
+
+    /// Digest 验证成功后提交该 nonce 已使用的最大 `nc`。
+    fn commit_nonce_nc(&self, nonce: &str, nc: Option<u64>, qop: Option<&str>) {
+        if qop != Some("auth") {
+            return;
+        }
+        let Some(nc) = nc else {
+            return;
+        };
+        let mut nonces = self.issued_nonces.write().unwrap();
+        if let Some(entry) = nonces.get_mut(nonce) {
+            if nc > entry.max_nc {
+                entry.max_nc = nc;
+            }
+        }
     }
 
     /// 注册或更新分机
@@ -1317,7 +1337,7 @@ mod tests {
                 },
             );
         }
-        assert!(!registrar.validate_nonce("stale-nonce", "127.0.0.1", None, None));
+        assert!(!registrar.check_nonce("stale-nonce", "127.0.0.1", None, None));
         // 过期条目应被移除
         assert!(!registrar
             .issued_nonces
@@ -1350,11 +1370,79 @@ mod tests {
             );
         }
         // 同 IP 同 nonce：nc 递增放行，重复 nc / 回退拒绝
-        assert!(registrar.validate_nonce("n1", "1.1.1.1", Some(2), Some("auth")));
-        assert!(!registrar.validate_nonce("n1", "1.1.1.1", Some(2), Some("auth")));
-        assert!(registrar.validate_nonce("n1", "1.1.1.1", Some(3), Some("auth")));
+        assert!(registrar.check_nonce("n1", "1.1.1.1", Some(2), Some("auth")));
+        registrar.commit_nonce_nc("n1", Some(2), Some("auth"));
+        assert!(!registrar.check_nonce("n1", "1.1.1.1", Some(2), Some("auth")));
+        assert!(registrar.check_nonce("n1", "1.1.1.1", Some(3), Some("auth")));
+        registrar.commit_nonce_nc("n1", Some(3), Some("auth"));
         // 不同 IP 复用同一 nonce 被拒
-        assert!(!registrar.validate_nonce("n1", "2.2.2.2", Some(4), Some("auth")));
+        assert!(!registrar.check_nonce("n1", "2.2.2.2", Some(4), Some("auth")));
+    }
+
+    #[test]
+    fn failed_digest_does_not_burn_nonce_nc() {
+        let registrar = RegistrarService::new(
+            "example.com".to_string(),
+            "pw".to_string(),
+            HashMap::new(),
+            1000,
+            2000,
+            IpBlockPolicy::default(),
+            Vec::new(),
+        );
+        {
+            let mut nonces = registrar.issued_nonces.write().unwrap();
+            nonces.insert(
+                "n1".to_string(),
+                NonceEntry {
+                    issued_at: now_secs(),
+                    ip: "1.1.1.1".to_string(),
+                    max_nc: 0,
+                },
+            );
+        }
+        // 仅检查不提交：模拟 Digest 校验失败的请求
+        assert!(registrar.check_nonce("n1", "1.1.1.1", Some(5), Some("auth")));
+        // 合法客户端仍可用同一 nc 重试
+        assert!(registrar.check_nonce("n1", "1.1.1.1", Some(5), Some("auth")));
+        registrar.commit_nonce_nc("n1", Some(5), Some("auth"));
+        assert!(!registrar.check_nonce("n1", "1.1.1.1", Some(5), Some("auth")));
+    }
+
+    #[test]
+    fn stale_nonce_does_not_count_ip_failure() {
+        let registrar = RegistrarService::new(
+            "example.com".to_string(),
+            "pw".to_string(),
+            HashMap::new(),
+            1000,
+            2000,
+            IpBlockPolicy::default(),
+            Vec::new(),
+        );
+        let from: SocketAddr = "203.0.113.30:5061".parse().unwrap();
+        // 客户端重连后复用已失效的 nonce（例如服务重启/超过 TTL），多次请求只应拿到
+        // 新的 401 挑战，不能累计为认证失败导致 IP 被永久封锁。
+        for i in 0..5 {
+            let auth = digest_authorization(
+                "1001",
+                "pw",
+                "example.com",
+                "expired-or-unknown-nonce",
+                "sip:example.com",
+            );
+            let resp = registrar.handle_register(
+                &register_request("1001", &format!("stale-{}", i), &auth),
+                from,
+                Transport::Tls,
+            );
+            assert_eq!(
+                parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+                Some(401)
+            );
+        }
+        assert!(!registrar.is_blocked("203.0.113.30"));
+        assert!(registrar.failed_ips.read().unwrap().is_empty());
     }
 
     #[test]

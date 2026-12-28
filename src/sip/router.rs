@@ -31,7 +31,7 @@ pub enum CallState {
 }
 
 /// 呼叫信息
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CallInfo {
     /// Call-ID
     pub call_id: String,
@@ -77,6 +77,142 @@ pub struct CallInfo {
     pub callee_relay_port: u16,
     /// 媒体中继是否已启动
     pub relay_started: bool,
+    /// 盲转成功后当前被叫 leg 的 Call-ID（None 表示与原主叫 leg 共用 call_id）
+    pub callee_leg_call_id: Option<String>,
+    /// 发往当前被叫 leg 的对话内请求所用 From tag（None 表示沿用 caller_tag）
+    pub callee_leg_local_tag: Option<String>,
+    /// 当前被叫 leg 的 To tag（None 表示沿用 callee_tag）
+    pub callee_leg_remote_tag: Option<String>,
+}
+
+impl CallInfo {
+    /// 当前被叫 leg 的 Call-ID
+    fn callee_leg_id(&self) -> &str {
+        self.callee_leg_call_id.as_deref().unwrap_or(&self.call_id)
+    }
+
+    /// 发往当前被叫 leg 的对话内请求 From tag
+    fn callee_leg_from_tag(&self) -> &str {
+        self.callee_leg_local_tag
+            .as_deref()
+            .unwrap_or(&self.caller_tag)
+    }
+
+    /// 当前被叫 leg 的 To tag（远端 tag）
+    fn callee_leg_to_tag(&self) -> Option<&str> {
+        self.callee_leg_remote_tag
+            .as_deref()
+            .or(self.callee_tag.as_deref())
+    }
+}
+
+/// 一次盲转（REFER）进行中的状态：minghe 作为 UAC 向目标分机发起的新被叫 leg
+#[derive(Debug, Clone)]
+struct TransferState {
+    /// 原呼叫 Call-ID
+    original_call_id: String,
+    /// 目标分机号
+    target_ext: String,
+    /// 新 leg 的 Call-ID
+    leg_call_id: String,
+    /// 新 leg INVITE 的本端 From tag
+    local_tag: String,
+    /// 新 leg INVITE 的 Via branch（CANCEL 与非 2xx ACK 必须复用同一 branch）
+    invite_branch: String,
+    /// 新 leg INVITE 的 CSeq 序号
+    invite_cseq: u32,
+    /// 目标分机的注册 Contact（新 leg Request-URI）
+    target_uri: String,
+    /// 新 leg 的本端 Contact URI
+    local_contact_uri: String,
+    /// 新 leg 的 From URI（沿用原主叫 URI）
+    caller_uri: String,
+    /// 目标分机的发送出口
+    target_sink: ConnectionSink,
+    /// 发给 REFER 发起方 NOTIFY 的对话信息
+    referrer_sink: ConnectionSink,
+    referrer_request_uri: String,
+    referrer_call_id: String,
+    referrer_from_uri: String,
+    referrer_from_tag: String,
+    referrer_to_uri: String,
+    referrer_to_tag: String,
+    referrer_contact_uri: String,
+    /// NOTIFY 的 CSeq 序号（每次发送前自增）
+    notify_cseq: u32,
+    /// 发往目标分机的 SDP offer 中被叫侧本地 SRTP 密钥
+    local_crypto: SrtpCryptoSuite,
+    local_crypto_gcm: SrtpCryptoSuite,
+    /// 目标 200 OK 的 To tag / Contact / SRTP / 媒体地址
+    remote_tag: Option<String>,
+    remote_contact: Option<String>,
+    remote_crypto: Option<SrtpCryptoSuite>,
+    remote_media_addr: Option<SocketAddr>,
+    /// 是否已向 REFER 发起方发送过 180 进度
+    ringing_notified: bool,
+    /// 原始主叫 offer SDP（用于给目标分机生成新被叫 leg 的 offer）
+    offer_body: String,
+    /// 复用原呼叫的被叫侧中继端口
+    callee_relay_port: u16,
+    /// 是否已收到目标 200 OK 并进入转接完成流程
+    answered: bool,
+}
+
+/// 重建对话内 BYE 所需参数（转接后新被叫 leg 与原主叫 leg 的对话标识不同）
+struct RebuiltBye {
+    request_uri: String,
+    from_uri: String,
+    from_tag: String,
+    to_uri: String,
+    to_tag: String,
+    call_id: String,
+    cseq: u32,
+}
+
+/// 盲转切换被叫侧时记录的原被叫 leg 信息（用于向旧被叫发送 BYE）
+struct OldCalleeLeg {
+    ext: String,
+    sink: Option<ConnectionSink>,
+    contact: Option<String>,
+    /// 旧被叫 leg 对话内的请求参数（旧被叫可能本身已是前一次盲转的新 leg）
+    from_uri: String,
+    from_tag: String,
+    to_uri: String,
+    to_tag: String,
+    call_id: String,
+    cseq: u32,
+    /// 原主叫对话参数（主叫侧对话在整个呼叫中保持不变）
+    caller_ext: String,
+    caller_tag: String,
+    caller_sink: ConnectionSink,
+    caller_contact: Option<String>,
+    caller_from_uri: String,
+    caller_to_uri: String,
+    caller_from_tag: String,
+}
+
+/// 盲转已完成 leg 的短期上下文：目标重传 200 OK 时需重发 ACK
+#[derive(Clone)]
+struct CompletedTransfer {
+    original_call_id: String,
+    state: TransferState,
+    remote_tag: String,
+    remote_contact: String,
+    completed_at: std::time::Instant,
+}
+
+/// 启动媒体中继所需的 CallInfo 快照（释放 active_calls 锁后再 await 端口绑定）
+struct RelayStartParams {
+    call_id: String,
+    caller_port: u16,
+    callee_port: u16,
+    media_addr: String,
+    caller_decrypt_crypto: Option<SrtpCryptoSuite>,
+    callee_encrypt_crypto: Option<SrtpCryptoSuite>,
+    callee_decrypt_crypto: Option<SrtpCryptoSuite>,
+    caller_encrypt_crypto: Option<SrtpCryptoSuite>,
+    caller_media_addr: Option<SocketAddr>,
+    callee_media_addr: Option<SocketAddr>,
 }
 
 /// 呼叫路由器
@@ -106,6 +242,12 @@ pub struct Router {
     udp_socket: Option<Arc<UdpSocket>>,
     /// 即时消息服务（MESSAGE 在线转发与离线暂存/补投）
     message_service: MessageService,
+    /// 转接中的新被叫 leg（新 Call-ID -> 转接状态）
+    pending_transfers: RwLock<HashMap<String, TransferState>>,
+    /// 转接成功后新被叫 leg 的 Call-ID -> 原呼叫 Call-ID
+    transferred_legs: RwLock<HashMap<String, String>>,
+    /// 盲转已完成的新被叫 leg（新 Call-ID -> ACK 重传上下文）
+    completed_transfers: RwLock<HashMap<String, CompletedTransfer>>,
 }
 
 impl Router {
@@ -142,6 +284,9 @@ impl Router {
             connection_writers,
             udp_socket,
             message_service,
+            pending_transfers: RwLock::new(HashMap::new()),
+            transferred_legs: RwLock::new(HashMap::new()),
+            completed_transfers: RwLock::new(HashMap::new()),
         }
     }
 
@@ -392,6 +537,12 @@ impl Router {
                 return parser::build_response(request_text, 488, "Not Acceptable Here");
             }
         };
+        tracing::debug!(
+            "主叫 {} 的 offer 编码摘要 (Call-ID={}):\n{}",
+            caller_ext,
+            call_id,
+            sdp_codec_summary(&invite_body)
+        );
 
         let (caller_remote_crypto_tag, caller_remote_crypto) =
             match extract_srtp_crypto_from_sdp(&invite_body) {
@@ -449,6 +600,12 @@ impl Router {
             relay_session.callee_port,
             &callee_cryptos,
         );
+        tracing::debug!(
+            "转发给被叫 {} 的 offer 编码摘要 (Call-ID={}):\n{}",
+            target_ext,
+            call_id,
+            sdp_codec_summary(&new_sdp)
+        );
 
         let target_uri = registered_contact_uri(&target_ext, &self.domain, &self.registrar);
         tracing::debug!(
@@ -502,6 +659,9 @@ impl Router {
             caller_relay_port: relay_session.caller_port,
             callee_relay_port: relay_session.callee_port,
             relay_started: false,
+            callee_leg_call_id: None,
+            callee_leg_local_tag: None,
+            callee_leg_remote_tag: None,
         };
 
         {
@@ -533,10 +693,47 @@ impl Router {
             None => return,
         };
 
+        // 盲转的新被叫 leg（新 Call-ID）走独立状态机，响应不转发给原主叫
+        if self
+            .pending_transfers
+            .read()
+            .unwrap()
+            .contains_key(&call_id)
+        {
+            self.handle_transfer_response(response_text, &call_id).await;
+            return;
+        }
+
         let status_code = match parser::extract_status_code(response_text) {
             Some(code) => code,
             None => return,
         };
+
+        // 盲转已完成 leg 的 200 OK 重传：重发 ACK，不再切换或转发给主叫
+        let completed = {
+            let mut completed = self.completed_transfers.write().unwrap();
+            let expired = completed
+                .get(&call_id)
+                .is_some_and(|c| c.completed_at.elapsed() > std::time::Duration::from_secs(64));
+            if expired {
+                completed.remove(&call_id);
+                None
+            } else {
+                completed.get(&call_id).cloned()
+            }
+        };
+        if let Some(done) = completed {
+            if status_code == 200 {
+                let ack = build_transfer_ack(
+                    &done.state,
+                    &self.domain,
+                    &done.remote_contact,
+                    &done.remote_tag,
+                );
+                let _ = done.state.target_sink.send(ack.into_bytes()).await;
+            }
+            return;
+        }
 
         let caller_sink;
         let caller_relay_port;
@@ -548,7 +745,20 @@ impl Router {
         {
             let mut calls = self.active_calls.write().unwrap();
             let call = match calls.get_mut(&call_id) {
-                Some(c) => c,
+                Some(c) => {
+                    if c.callee_leg_call_id.is_some() {
+                        // 盲转完成后，原被叫 leg 已不再是当前对话；
+                        // 它重传的旧最终响应（如未收到 ACK 的 200 OK）不能覆盖
+                        // 新 leg 的 SRTP/媒体地址，也不能把已转接的通话清理掉。
+                        tracing::debug!(
+                            "忽略盲转后旧被叫 leg 的迟到响应: Call-ID={}, status={}",
+                            call_id,
+                            status_code
+                        );
+                        return;
+                    }
+                    c
+                }
                 None => {
                     tracing::debug!("收到未知呼叫的响应: Call-ID={}", call_id);
                     return;
@@ -610,6 +820,15 @@ impl Router {
                         status_code,
                         reason_phrase(response_text),
                         call_id
+                    );
+                    // 仅输出媒体行/编码映射摘要（不含 SDES 密钥），便于定位
+                    // 被叫因编码或传输不兼容返回 488 的原因。
+                    tracing::debug!(
+                        "被叫失败时的主叫 offer 编码摘要 (Call-ID={}):\n{}",
+                        call_id,
+                        sdp_codec_summary(
+                            &parser::extract_body(&call.original_invite).unwrap_or_default()
+                        )
                     );
                 }
                 _ => {}
@@ -693,11 +912,13 @@ impl Router {
             // 主叫侧判定 answer 不兼容而挂断。这里在末尾补一行无副作用的
             // 媒体属性（a=ptime），使 crypto 不再位于最后一行。
             let new_sdp = ensure_answer_crypto_not_last_line(&new_sdp);
-            // 补全 SDP 中缺失的 a=rtpmap 映射：部分老终端在 answer 中回声了
-            // offer 中的 payload type 但未提供对应的 a=rtpmap 行（如 102、101 等
-            // 动态 payload type），严格客户端（MicroSIP/Bria 的 PJSIP 栈）会因
-            // 找不到映射而拒绝 SDP 协商。这里补 `unknown/8000` 占位使解析通过。
-            let new_sdp = fill_missing_rtpmap(&new_sdp);
+            // 补全 SDP 中缺失的 a=rtpmap 映射：部分终端在 answer 中回声了
+            // offer 中的动态 payload type 却漏掉了对应的 a=rtpmap 行。
+            // 从原始 offer 的音频段恢复真实的 rtpmap 并插入 answer 音频段，
+            // 不要伪造 unknown/8000（会破坏 DTMF/编码协商，且追加到 SDP 末尾
+            // 在存在 video 段时会落到错误媒体段）。
+            let offer_sdp = parser::extract_body(&original_invite).unwrap_or_default();
+            let new_sdp = fill_missing_rtpmap(&new_sdp, &offer_sdp);
             tracing::debug!(
                 "转发给主叫 {} 的 answer SDP (Call-ID={}):\n{}",
                 callee_ext,
@@ -769,7 +990,10 @@ impl Router {
                 }
             };
             if should_start {
-                self.start_media_relay(&call_id).await;
+                if let Err(e) = self.start_media_relay(&call_id).await {
+                    tracing::error!("媒体中继启动失败 (Call-ID={}): {}", call_id, e);
+                    self.abort_established_call(&call_id).await;
+                }
             } else {
                 let calls = self.active_calls.read().unwrap();
                 if let Some(call) = calls.get(&call_id) {
@@ -826,7 +1050,7 @@ impl Router {
 
     /// 处理 BYE 请求
     pub async fn handle_bye(&self, request_text: &str, from_extension: &str) -> Vec<u8> {
-        let call_id = match parser::extract_call_id(request_text) {
+        let incoming_call_id = match parser::extract_call_id(request_text) {
             Some(id) => id,
             None => {
                 return parser::build_response(
@@ -834,6 +1058,33 @@ impl Router {
                     481,
                     "Call/Transaction Does Not Exist",
                 );
+            }
+        };
+
+        // 转接成功后，被叫（新 leg）的 BYE 使用新 Call-ID；先映射回原呼叫 Call-ID
+        let call_id = {
+            let mapped = {
+                let calls = self.active_calls.read().unwrap();
+                if calls.contains_key(&incoming_call_id) {
+                    Some(incoming_call_id.clone())
+                } else {
+                    self.transferred_legs
+                        .read()
+                        .unwrap()
+                        .get(&incoming_call_id)
+                        .cloned()
+                }
+            };
+            match mapped {
+                Some(id) => id,
+                None => {
+                    tracing::warn!("收到未知呼叫的 BYE: {}", incoming_call_id);
+                    return parser::build_response(
+                        request_text,
+                        481,
+                        "Call/Transaction Does Not Exist",
+                    );
+                }
             }
         };
 
@@ -846,6 +1097,7 @@ impl Router {
         let target_uri;
         let bye_from_caller;
         let bye_from_callee;
+        let rebuild: Option<RebuiltBye>;
 
         {
             let calls = self.active_calls.read().unwrap();
@@ -862,10 +1114,13 @@ impl Router {
             };
 
             // 主叫 From tag 与消息 From tag 一致 → BYE 由主叫发出；
-            // 被叫 tag（200 OK 的 To tag）与消息 From tag 一致 → BYE 由被叫发出。
-            bye_from_caller = !bye_from_tag.is_empty() && bye_from_tag == call.caller_tag;
+            // 当前被叫 leg 的 To tag 与消息 From tag 一致 → BYE 由被叫发出。
+            let from_transferred_callee = incoming_call_id != call.call_id;
+            bye_from_caller = !from_transferred_callee
+                && !bye_from_tag.is_empty()
+                && bye_from_tag == call.caller_tag;
             bye_from_callee = !bye_from_tag.is_empty()
-                && call.callee_tag.as_deref() == Some(bye_from_tag.as_str());
+                && call.callee_leg_to_tag() == Some(bye_from_tag.as_str());
 
             // 身份校验：仅接受由呼叫任一方发起的 BYE。
             // 1) tag 与对话匹配（标准场景）；
@@ -899,11 +1154,54 @@ impl Router {
                 target_uri = call.callee_remote_contact.clone().unwrap_or_else(|| {
                     registered_contact_uri(&call.callee_ext, &self.domain, &self.registrar)
                 });
+                if call.callee_leg_call_id.is_some() {
+                    // 被叫已转接为独立 leg：按新 leg 的对话标识重建 BYE
+                    rebuild = Some(RebuiltBye {
+                        request_uri: target_uri.clone(),
+                        from_uri: original_dialog_uri(
+                            &call.original_invite,
+                            "From",
+                            &call.caller_ext,
+                            &self.domain,
+                        ),
+                        from_tag: call.callee_leg_from_tag().to_string(),
+                        to_uri: format!("sip:{}@{}", call.callee_ext, self.domain),
+                        to_tag: call.callee_leg_to_tag().unwrap_or_default().to_string(),
+                        call_id: call.callee_leg_id().to_string(),
+                        cseq: cseq_number(&call.original_invite).unwrap_or(1) + 1,
+                    });
+                } else {
+                    rebuild = None;
+                }
             } else {
                 other_sink = Some(call.caller_sink.clone());
                 target_uri = call.caller_remote_contact.clone().unwrap_or_else(|| {
                     registered_contact_uri(&call.caller_ext, &self.domain, &self.registrar)
                 });
+                if incoming_call_id != call.call_id {
+                    // 来自转接后的新被叫 leg：按原主叫侧对话标识重建 BYE
+                    rebuild = Some(RebuiltBye {
+                        request_uri: target_uri.clone(),
+                        from_uri: original_dialog_uri(
+                            &call.original_invite,
+                            "To",
+                            &call.callee_ext,
+                            &self.domain,
+                        ),
+                        from_tag: call.callee_tag.clone().unwrap_or_default(),
+                        to_uri: original_dialog_uri(
+                            &call.original_invite,
+                            "From",
+                            &call.caller_ext,
+                            &self.domain,
+                        ),
+                        to_tag: call.caller_tag.clone(),
+                        call_id: call.call_id.clone(),
+                        cseq: cseq_number(&call.original_invite).unwrap_or(1) + 1,
+                    });
+                } else {
+                    rebuild = None;
+                }
             }
         }
 
@@ -935,13 +1233,31 @@ impl Router {
 
         // 转发 BYE 到对端
         if let Some(sink) = other_sink {
-            let forwarded_bye = build_outbound_request(
-                request_text,
-                &target_uri,
-                &self.domain,
-                "",
-                sink.transport(),
-            );
+            let forwarded_bye = match rebuild {
+                Some(r) => build_in_dialog_request(
+                    "BYE",
+                    &r.request_uri,
+                    &r.from_uri,
+                    &r.from_tag,
+                    &r.to_uri,
+                    &r.to_tag,
+                    &r.call_id,
+                    r.cseq,
+                    sink.transport(),
+                    &self.domain,
+                    "",
+                    &[],
+                    None,
+                    "",
+                ),
+                None => build_outbound_request(
+                    request_text,
+                    &target_uri,
+                    &self.domain,
+                    "",
+                    sink.transport(),
+                ),
+            };
             match sink.send(forwarded_bye.into_bytes()).await {
                 Ok(_) => tracing::debug!(
                     "BYE 已转发到对端 {} (Call-ID: {})",
@@ -1067,23 +1383,909 @@ impl Router {
         calls.contains_key(call_id)
     }
 
-    /// 启动媒体中继
-    async fn start_media_relay(&self, call_id: &str) {
-        let calls = self.active_calls.read().unwrap();
-        if let Some(call) = calls.get(call_id) {
-            tracing::info!(
-                "启动 SRTP B2BUA 媒体中继: Call-ID={}, 主叫端口={}, 被叫端口={}",
-                call_id,
-                call.caller_relay_port,
-                call.callee_relay_port
-            );
+    /// 处理 REFER 请求（盲转）
+    ///
+    /// 返回（响应字节，新被叫 leg 的 Call-ID；仅 202 Accepted 时 Some）。
+    /// 202 由调用方（server）发出后，再调用 [`Router::begin_refer_transfer`] 拨目标分机。
+    pub async fn handle_refer(
+        &self,
+        request_text: &str,
+        from_ext: &str,
+    ) -> (Vec<u8>, Option<String>) {
+        let reject = |code: u16, reason: &str| {
+            (parser::build_response(request_text, code, reason), None)
+        };
 
-            // 启动 UDP 中继任务
-            let caller_port = call.caller_relay_port;
-            let callee_port = call.callee_relay_port;
-            let media_addr = self.media_addr.clone();
-            let call_id_clone = call_id.to_string();
-            let caller_decrypt_crypto = call.caller_remote_crypto.clone();
+        let incoming_call_id = match parser::extract_call_id(request_text) {
+            Some(id) => id,
+            None => return reject(481, "Call/Transaction Does Not Exist"),
+        };
+        let from_tag = parser::extract_from_tag(request_text).unwrap_or_default();
+
+        // 提取 Refer-To 目标分机号
+        let refer_to = match parser::extract_header_value(request_text, "Refer-To") {
+            Some(v) => v,
+            None => return reject(400, "Bad Request"),
+        };
+        let target_ext = match parser::extract_extension(&refer_to) {
+            Some(ext) => ext,
+            None => return reject(400, "Bad Request"),
+        };
+        if !trunk::is_extension_number(&target_ext, self.range_start, self.range_end) {
+            return reject(403, "Forbidden");
+        }
+
+        // 快照原呼叫信息（校验均在读锁内完成，随后释放锁）
+        let call = {
+            let calls = self.active_calls.read().unwrap();
+            let call_id = if calls.contains_key(&incoming_call_id) {
+                incoming_call_id.clone()
+            } else {
+                match self.transferred_legs.read().unwrap().get(&incoming_call_id) {
+                    Some(id) => id.clone(),
+                    None => return reject(481, "Call/Transaction Does Not Exist"),
+                }
+            };
+            match calls.get(&call_id) {
+                Some(c) => c.clone(),
+                None => return reject(481, "Call/Transaction Does Not Exist"),
+            }
+        };
+
+        if call.state != CallState::Established {
+            return reject(403, "Forbidden");
+        }
+
+        // 对话身份校验：From tag 必须匹配当前主叫或被叫的远端 tag
+        let referrer_is_caller = !from_tag.is_empty() && from_tag == call.caller_tag;
+        let referrer_is_callee = !from_tag.is_empty()
+            && call.callee_leg_to_tag() == Some(from_tag.as_str());
+        if !referrer_is_caller && !referrer_is_callee {
+            tracing::warn!(
+                "REFER From tag ({}) 与对话不匹配，拒绝 (Call-ID={})",
+                from_tag,
+                incoming_call_id
+            );
+            return reject(481, "Call/Transaction Does Not Exist");
+        }
+        // 连接层身份校验（TLS 已认证连接）
+        if !from_ext.is_empty() {
+            let expected = if referrer_is_caller {
+                &call.caller_ext
+            } else {
+                &call.callee_ext
+            };
+            if from_ext != expected {
+                tracing::warn!(
+                    "REFER 连接认证分机 {} 与对话身份 {} 不一致，拒绝",
+                    from_ext,
+                    expected
+                );
+                return reject(403, "Forbidden");
+            }
+        }
+        // 不能转给当前通话双方
+        if target_ext == call.caller_ext || target_ext == call.callee_ext {
+            return reject(403, "Forbidden");
+        }
+        // 目标必须是已注册分机
+        if !self.registrar.is_registered(&target_ext) {
+            return reject(404, "Not Found");
+        }
+        let target_sink = match self.get_outbound(&target_ext) {
+            Some(s) => s,
+            None => return reject(480, "Temporarily Unavailable"),
+        };
+        let offer_body = match parser::extract_body(&call.original_invite) {
+            Some(b) if !b.trim().is_empty() => b,
+            _ => return reject(488, "Not Acceptable Here"),
+        };
+        let original_from_uri = original_dialog_uri(
+            &call.original_invite,
+            "From",
+            &call.caller_ext,
+            &self.domain,
+        );
+        let original_to_uri =
+            original_dialog_uri(&call.original_invite, "To", &call.callee_ext, &self.domain);
+
+        let leg_call_id = parser::generate_call_id();
+        let local_tag = parser::generate_tag();
+        let target_uri = registered_contact_uri(&target_ext, &self.domain, &self.registrar);
+        let local_contact_uri =
+            server_contact_uri(&call.caller_ext, &self.domain, target_sink.transport());
+        let local_crypto = SrtpCryptoSuite::new();
+        let local_crypto_gcm = SrtpCryptoSuite::new_with_suite(SrtpSuite::AeadAes128Gcm);
+
+        // 通知对象：REFER 发起方所在对话
+        let (
+            referrer_sink,
+            referrer_request_uri,
+            referrer_call_id,
+            referrer_from_uri,
+            referrer_from_tag,
+            referrer_to_uri,
+            referrer_to_tag,
+            referrer_contact_uri,
+        ) = if referrer_is_caller {
+            let callee_tag = call.callee_tag.clone().unwrap_or_default();
+            let request_uri = call
+                .caller_remote_contact
+                .clone()
+                .unwrap_or_else(|| {
+                    registered_contact_uri(&call.caller_ext, &self.domain, &self.registrar)
+                });
+            (
+                call.caller_sink.clone(),
+                request_uri,
+                call.call_id.clone(),
+                original_to_uri.clone(),
+                callee_tag,
+                original_from_uri.clone(),
+                call.caller_tag.clone(),
+                server_contact_uri(
+                    &call.callee_ext,
+                    &self.domain,
+                    call.caller_sink.transport(),
+                ),
+            )
+        } else {
+            let sink = call.callee_sink.clone().unwrap_or_else(|| target_sink.clone());
+            let request_uri = call
+                .callee_remote_contact
+                .clone()
+                .unwrap_or_else(|| {
+                    registered_contact_uri(&call.callee_ext, &self.domain, &self.registrar)
+                });
+            // 盲转后的新被叫 leg 的对话 To URI 是当前被叫分机 URI；
+            // 仅原被叫（未转接）才使用原始 INVITE 的 To URI。
+            let referrer_to_uri = if call.callee_leg_call_id.is_some() {
+                format!("sip:{}@{}", call.callee_ext, self.domain)
+            } else {
+                original_to_uri.clone()
+            };
+            (
+                sink.clone(),
+                request_uri,
+                call.callee_leg_id().to_string(),
+                original_from_uri.clone(),
+                call.callee_leg_from_tag().to_string(),
+                referrer_to_uri,
+                call.callee_leg_to_tag().unwrap_or_default().to_string(),
+                server_contact_uri(&call.caller_ext, &self.domain, sink.transport()),
+            )
+        };
+
+        let invite_branch = parser::generate_branch();
+        let state = TransferState {
+            original_call_id: call.call_id.clone(),
+            target_ext: target_ext.clone(),
+            leg_call_id: leg_call_id.clone(),
+            local_tag,
+            invite_branch,
+            invite_cseq: 1,
+            target_uri,
+            local_contact_uri,
+            caller_uri: original_from_uri,
+            target_sink,
+            referrer_sink,
+            referrer_request_uri,
+            referrer_call_id,
+            referrer_from_uri,
+            referrer_from_tag,
+            referrer_to_uri,
+            referrer_to_tag,
+            referrer_contact_uri,
+            notify_cseq: 1,
+            local_crypto,
+            local_crypto_gcm,
+            remote_tag: None,
+            remote_contact: None,
+            remote_crypto: None,
+            remote_media_addr: None,
+            ringing_notified: false,
+            offer_body,
+            callee_relay_port: call.callee_relay_port,
+            answered: false,
+        };
+
+        // 同一原呼叫只允许一个进行中的转接，原子检查并插入
+        {
+            let mut pending = self.pending_transfers.write().unwrap();
+            if pending
+                .values()
+                .any(|st| st.original_call_id == call.call_id && !st.answered)
+            {
+                return reject(491, "Request Pending");
+            }
+            pending.insert(leg_call_id.clone(), state);
+        }
+
+        let contact = format!(
+            "<{}>",
+            server_contact_uri(&call.caller_ext, &self.domain, call.caller_sink.transport())
+        );
+        let response = parser::build_response_with_headers(
+            request_text,
+            202,
+            "Accepted",
+            &[("Contact", contact.as_str())],
+        );
+        tracing::info!(
+            "收到 REFER: 原呼叫 {} 请求盲转到分机 {}（新 leg Call-ID: {}）",
+            call.call_id,
+            target_ext,
+            leg_call_id
+        );
+        (response, Some(leg_call_id))
+    }
+
+    /// 在 REFER 的 202 响应已发出后，启动向目标分机的新被叫 leg
+    /// （先发 NOTIFY 100 Trying，再发新 INVITE）。
+    pub async fn begin_refer_transfer(&self, leg_call_id: &str) {
+        let state = {
+            let pending = self.pending_transfers.read().unwrap();
+            match pending.get(leg_call_id) {
+                Some(st) => st.clone(),
+                None => return,
+            }
+        };
+
+        // NOTIFY 100 Trying：告知 REFER 发起方转接请求已受理
+        self.send_transfer_notify(leg_call_id, "100 Trying").await;
+
+        let cryptos = vec![
+            parser::SdpCrypto {
+                tag: 1,
+                suite: state.local_crypto.suite_name().to_string(),
+                key_b64: state.local_crypto.to_sdes_key(),
+            },
+            parser::SdpCrypto {
+                tag: 2,
+                suite: state.local_crypto_gcm.suite_name().to_string(),
+                key_b64: state.local_crypto_gcm.to_sdes_key(),
+            },
+        ];
+        let new_sdp = parser::rewrite_sdp_with_cryptos(
+            &state.offer_body,
+            &self.media_addr,
+            state.callee_relay_port,
+            &cryptos,
+        );
+        let invite = build_in_dialog_request_with_branch(
+            Some(&state.invite_branch),
+            "INVITE",
+            &state.target_uri,
+            &state.caller_uri,
+            &state.local_tag,
+            &format!("sip:{}@{}", state.target_ext, self.domain),
+            "",
+            &state.leg_call_id,
+            state.invite_cseq,
+            state.target_sink.transport(),
+            &self.domain,
+            &state.local_contact_uri,
+            &[],
+            Some(&new_sdp),
+            "application/sdp",
+        );
+        if let Err(e) = state.target_sink.send(invite.into_bytes()).await {
+            tracing::error!(
+                "盲转：无法向目标 {} 发送 INVITE: {}",
+                state.target_ext,
+                e
+            );
+            self.send_transfer_notify(leg_call_id, "500 Internal Server Error")
+                .await;
+            self.pending_transfers.write().unwrap().remove(leg_call_id);
+        }
+    }
+
+    /// 向 REFER 发起方发送 NOTIFY（sipfrag 转接进度/结果）
+    async fn send_transfer_notify(&self, leg_call_id: &str, status_line: &str) -> bool {
+        let (state, cseq) = {
+            let mut pending = self.pending_transfers.write().unwrap();
+            match pending.get_mut(leg_call_id) {
+                Some(st) => {
+                    let cseq = st.notify_cseq;
+                    st.notify_cseq += 1;
+                    (st.clone(), cseq)
+                }
+                None => return false,
+            }
+        };
+        let subscription_state = if status_line.starts_with('1') {
+            "active"
+        } else {
+            "terminated;reason=noresource"
+        };
+        let body = format!("SIP/2.0 {}\r\n", status_line);
+        let notify = build_in_dialog_request(
+            "NOTIFY",
+            &state.referrer_request_uri,
+            &state.referrer_from_uri,
+            &state.referrer_from_tag,
+            &state.referrer_to_uri,
+            &state.referrer_to_tag,
+            &state.referrer_call_id,
+            cseq,
+            state.referrer_sink.transport(),
+            &self.domain,
+            &state.referrer_contact_uri,
+            &[
+                ("Event", "refer".to_string()),
+                ("Subscription-State", subscription_state.to_string()),
+            ],
+            Some(&body),
+            "message/sipfrag;version=2.0",
+        );
+        match state.referrer_sink.send(notify.into_bytes()).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(
+                    "盲转：向 REFER 发起方发送 NOTIFY ({}) 失败: {}",
+                    status_line,
+                    e
+                );
+                false
+            }
+        }
+    }
+
+    /// 处理盲转新被叫 leg 的响应（新 Call-ID，不转发给原主叫）
+    async fn handle_transfer_response(&self, response_text: &str, leg_call_id: &str) {
+        let status_code = match parser::extract_status_code(response_text) {
+            Some(c) => c,
+            None => return,
+        };
+        let state = {
+            let pending = self.pending_transfers.read().unwrap();
+            match pending.get(leg_call_id) {
+                Some(st) => st.clone(),
+                None => return,
+            }
+        };
+
+        // 已完成/正在完成的 leg 再次收到 200 OK（重传）：只重发 ACK，不重复切换
+        if status_code == 200 && state.answered {
+            let remote_tag = parser::extract_to_tag(response_text)
+                .or_else(|| state.remote_tag.clone())
+                .unwrap_or_default();
+            let remote_contact = parser::extract_contact_uri(response_text)
+                .or_else(|| state.remote_contact.clone())
+                .unwrap_or_else(|| state.target_uri.clone());
+            let ack = build_transfer_ack(&state, &self.domain, &remote_contact, &remote_tag);
+            let _ = state.target_sink.send(ack.into_bytes()).await;
+            return;
+        }
+
+        match status_code {
+            100 => {}
+            180 | 183 => {
+                let should_notify = {
+                    let mut pending = self.pending_transfers.write().unwrap();
+                    match pending.get_mut(leg_call_id) {
+                        Some(st) if !st.ringing_notified => {
+                            st.ringing_notified = true;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if should_notify {
+                    let line = if status_code == 180 {
+                        "180 Ringing"
+                    } else {
+                        "183 Session Progress"
+                    };
+                    self.send_transfer_notify(leg_call_id, line).await;
+                }
+            }
+            200 => {
+                self.handle_transfer_answered(&state, response_text).await;
+            }
+            n if n >= 300 => {
+                tracing::info!(
+                    "盲转失败：目标 {} 返回 {} {} (Call-ID={})",
+                    state.target_ext,
+                    status_code,
+                    reason_phrase(response_text),
+                    state.leg_call_id
+                );
+                let line = format!("{} {}", status_code, reason_phrase(response_text));
+                self.send_transfer_notify(leg_call_id, &line).await;
+                // 非 2xx 最终响应需要由 UAC 发送 ACK
+                let to_tag = parser::extract_to_tag(response_text).unwrap_or_default();
+                let ack = build_in_dialog_request_with_branch(
+                    Some(&state.invite_branch),
+                    "ACK",
+                    &state.target_uri,
+                    &state.caller_uri,
+                    &state.local_tag,
+                    &format!("sip:{}@{}", state.target_ext, self.domain),
+                    &to_tag,
+                    &state.leg_call_id,
+                    state.invite_cseq,
+                    state.target_sink.transport(),
+                    &self.domain,
+                    &state.local_contact_uri,
+                    &[],
+                    None,
+                    "",
+                );
+                let _ = state.target_sink.send(ack.into_bytes()).await;
+                self.pending_transfers.write().unwrap().remove(leg_call_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// 目标分机应答 200 OK：ACK、切换被叫侧与媒体中继、NOTIFY 200 并挂断旧被叫 leg
+    async fn handle_transfer_answered(&self, state: &TransferState, response_text: &str) {
+        // 先原子标记为已应答：无论后续 tag/SRTP 校验是否通过，目标 200 OK 已使
+        // INVITE 事务进入终态，cleanup_call 不能再发 CANCEL；也防止重复 200 重复切换。
+        let proceed = {
+            let mut pending = self.pending_transfers.write().unwrap();
+            match pending.get_mut(&state.leg_call_id) {
+                Some(st) if !st.answered => {
+                    st.answered = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !proceed {
+            return;
+        }
+
+        let remote_tag = match parser::extract_to_tag(response_text) {
+            Some(t) => t,
+            None => {
+                tracing::warn!("盲转：目标 {} 的 200 OK 缺少 To tag", state.target_ext);
+                self.fail_transfer_answered(state, response_text, "500 Internal Server Error")
+                    .await;
+                return;
+            }
+        };
+        let remote_contact = parser::extract_contact_uri(response_text)
+            .unwrap_or_else(|| state.target_uri.clone());
+        let body = parser::extract_body(response_text).unwrap_or_default();
+        let remote_crypto = match extract_srtp_crypto_from_sdp(&body) {
+            Some((tag, crypto)) if callee_answer_crypto_is_offered(tag, crypto.suite()) => crypto,
+            _ => {
+                tracing::warn!(
+                    "盲转：目标 {} 的 200 OK 缺少兼容的 SRTP crypto (Call-ID={})",
+                    state.target_ext,
+                    state.leg_call_id
+                );
+                self.fail_transfer_answered(state, response_text, "488 Not Acceptable Here")
+                    .await;
+                return;
+            }
+        };
+        let remote_media_addr = extract_audio_media_addr_from_sdp(&body);
+
+        // 记录目标应答信息，供后续 200 OK 重传时重发 ACK
+        {
+            let mut pending = self.pending_transfers.write().unwrap();
+            if let Some(st) = pending.get_mut(&state.leg_call_id) {
+                st.remote_tag = Some(remote_tag.clone());
+                st.remote_contact = Some(remote_contact.clone());
+                st.remote_crypto = Some(remote_crypto.clone());
+                st.remote_media_addr = remote_media_addr;
+            }
+        }
+
+        // 先 ACK 目标的 200 OK（新 leg 由 minghe 作为 UAC 直接应答；2xx ACK 使用新 branch）
+        let ack = build_transfer_ack(state, &self.domain, &remote_contact, &remote_tag);
+        if let Err(e) = state.target_sink.send(ack.into_bytes()).await {
+            tracing::warn!("盲转：无法向目标 {} 发送 ACK: {}", state.target_ext, e);
+        }
+
+        // 切换 CallInfo 被叫侧到新 leg，记录原被叫信息用于挂断；
+        // transferred_legs 与 completed_transfers 在同一把 active_calls 写锁内更新，
+        // 避免与并发的 BYE/cleanup_call 产生状态空窗。
+        let switched = {
+            let mut calls = self.active_calls.write().unwrap();
+            match calls.get_mut(&state.original_call_id) {
+                Some(call) => {
+                    let callee_leg_transferred = call.callee_leg_call_id.is_some();
+                    let original_from_uri = original_dialog_uri(
+                        &call.original_invite,
+                        "From",
+                        &call.caller_ext,
+                        &self.domain,
+                    );
+                    let original_to_uri = original_dialog_uri(
+                        &call.original_invite,
+                        "To",
+                        &call.callee_ext,
+                        &self.domain,
+                    );
+                    // 旧被叫若本身是前一次盲转的新 leg，其对话标识与原始主叫 leg 不同：
+                    // 必须使用当前被叫 leg 的 Call-ID / From tag / To tag / To URI，
+                    // 否则旧被叫会以 481 拒绝 BYE，继续停留在通话中。
+                    let old_to_uri = if callee_leg_transferred {
+                        format!("sip:{}@{}", call.callee_ext, self.domain)
+                    } else {
+                        original_to_uri.clone()
+                    };
+                    let old_cseq = cseq_number(&call.original_invite).unwrap_or(1) + 1;
+                    let old = OldCalleeLeg {
+                        ext: call.callee_ext.clone(),
+                        sink: call.callee_sink.clone(),
+                        contact: call.callee_remote_contact.clone(),
+                        from_uri: original_from_uri.clone(),
+                        from_tag: call.callee_leg_from_tag().to_string(),
+                        to_uri: old_to_uri,
+                        to_tag: call.callee_leg_to_tag().unwrap_or_default().to_string(),
+                        call_id: call.callee_leg_id().to_string(),
+                        cseq: old_cseq,
+                        caller_ext: call.caller_ext.clone(),
+                        caller_tag: call.caller_tag.clone(),
+                        caller_sink: call.caller_sink.clone(),
+                        caller_contact: call.caller_remote_contact.clone(),
+                        caller_from_uri: original_to_uri,
+                        caller_to_uri: original_from_uri,
+                        caller_from_tag: call.callee_tag.clone().unwrap_or_default(),
+                    };
+                    call.callee_ext = state.target_ext.clone();
+                    call.callee_sink = Some(state.target_sink.clone());
+                    call.callee_remote_contact = Some(remote_contact.clone());
+                    call.callee_remote_crypto = Some(remote_crypto);
+                    call.callee_media_addr = remote_media_addr;
+                    call.callee_local_crypto = Some(state.local_crypto.clone());
+                    call.callee_local_crypto_gcm = Some(state.local_crypto_gcm.clone());
+                    call.callee_leg_call_id = Some(state.leg_call_id.clone());
+                    call.callee_leg_local_tag = Some(state.local_tag.clone());
+                    call.callee_leg_remote_tag = Some(remote_tag.clone());
+                    call.state = CallState::Established;
+                    call.relay_started = false;
+                    self.transferred_legs
+                        .write()
+                        .unwrap()
+                        .insert(state.leg_call_id.clone(), state.original_call_id.clone());
+                    let mut completed = self.completed_transfers.write().unwrap();
+                    completed.retain(|_, d| {
+                        d.completed_at.elapsed() < std::time::Duration::from_secs(64)
+                    });
+                    completed.insert(
+                        state.leg_call_id.clone(),
+                        CompletedTransfer {
+                            original_call_id: state.original_call_id.clone(),
+                            state: state.clone(),
+                            remote_tag: remote_tag.clone(),
+                            remote_contact: remote_contact.clone(),
+                            completed_at: std::time::Instant::now(),
+                        },
+                    );
+                    Some(old)
+                }
+                None => None,
+            }
+        };
+        let Some(old) = switched else {
+            // 原呼叫已结束：挂断新 leg
+            let bye = build_in_dialog_request(
+                "BYE",
+                &remote_contact,
+                &state.caller_uri,
+                &state.local_tag,
+                &format!("sip:{}@{}", state.target_ext, self.domain),
+                &remote_tag,
+                &state.leg_call_id,
+                state.invite_cseq + 1,
+                state.target_sink.transport(),
+                &self.domain,
+                &state.local_contact_uri,
+                &[],
+                None,
+                "",
+            );
+            let _ = state.target_sink.send(bye.into_bytes()).await;
+            self.pending_transfers
+                .write()
+                .unwrap()
+                .remove(&state.leg_call_id);
+            return;
+        };
+
+        // 停止旧媒体中继并等待端口释放，再用新被叫侧参数重启（复用同一对端口）。
+        // 主叫侧对话与密钥在整个呼叫中不变，沿用旧中继已学习到的主叫 NAT 地址，
+        // 避免重启后主叫暂时不发声（VAD/静音）时被叫→主叫媒体被发往不可达的 SDP 私网地址。
+        let learned_addrs = self
+            .media_manager
+            .stop_session_and_wait(&state.original_call_id)
+            .await;
+        let still_active = {
+            let mut calls = self.active_calls.write().unwrap();
+            match calls.get_mut(&state.original_call_id) {
+                Some(call) => {
+                    if let Some((Some(caller_addr), _)) = learned_addrs {
+                        if call.caller_media_addr != Some(caller_addr) {
+                            tracing::info!(
+                                "盲转：沿用旧中继学习到的主叫媒体地址 {}（SDP 地址 {:?}）",
+                                caller_addr,
+                                call.caller_media_addr
+                            );
+                        }
+                        call.caller_media_addr = Some(caller_addr);
+                    }
+                    call.relay_started = true;
+                    true
+                }
+                None => false,
+            }
+        };
+        if still_active {
+            if let Err(e) = self.start_media_relay(&state.original_call_id).await {
+                tracing::error!(
+                    "盲转：重启媒体中继失败 (Call-ID={}): {}",
+                    state.original_call_id,
+                    e
+                );
+                self.send_transfer_notify(&state.leg_call_id, "500 Internal Server Error")
+                    .await;
+                self.abort_transferred_call(state, &old, &remote_contact, &remote_tag)
+                    .await;
+                self.pending_transfers
+                    .write()
+                    .unwrap()
+                    .remove(&state.leg_call_id);
+                self.cleanup_call(&state.original_call_id);
+                return;
+            }
+        }
+
+        // NOTIFY 200 OK 通知 REFER 发起方转接成功
+        self.send_transfer_notify(&state.leg_call_id, "200 OK").await;
+        self.pending_transfers
+            .write()
+            .unwrap()
+            .remove(&state.leg_call_id);
+
+        // 挂断原被叫 leg（转接发起方）
+        if let Some(old_sink) = old.sink.clone() {
+            let old_contact = old
+                .contact
+                .clone()
+                .unwrap_or_else(|| registered_contact_uri(&old.ext, &self.domain, &self.registrar));
+            self.send_dialog_bye(
+                &old_sink,
+                &old_contact,
+                &old.from_uri,
+                &old.from_tag,
+                &old.to_uri,
+                &old.to_tag,
+                &old.call_id,
+                old.cseq,
+            )
+            .await;
+        }
+    }
+
+    /// 发送一条对话内 BYE（尽力而为）
+    #[allow(clippy::too_many_arguments)]
+    async fn send_dialog_bye(
+        &self,
+        sink: &ConnectionSink,
+        request_uri: &str,
+        from_uri: &str,
+        from_tag: &str,
+        to_uri: &str,
+        to_tag: &str,
+        call_id: &str,
+        cseq: u32,
+    ) {
+        let bye = build_in_dialog_request(
+            "BYE",
+            request_uri,
+            from_uri,
+            from_tag,
+            to_uri,
+            to_tag,
+            call_id,
+            cseq,
+            sink.transport(),
+            &self.domain,
+            "",
+            &[],
+            None,
+            "",
+        );
+        let _ = sink.send(bye.into_bytes()).await;
+    }
+
+    /// 盲转后媒体中继重启失败：向主叫、旧被叫、新被叫都发送 BYE 后结束呼叫
+    async fn abort_transferred_call(
+        &self,
+        state: &TransferState,
+        old: &OldCalleeLeg,
+        remote_contact: &str,
+        remote_tag: &str,
+    ) {
+        // 1) 主叫（B2BUA 以原被叫身份）
+        let caller_contact = old.caller_contact.clone().unwrap_or_else(|| {
+            registered_contact_uri(&old.caller_ext, &self.domain, &self.registrar)
+        });
+        self.send_dialog_bye(
+            &old.caller_sink,
+            &caller_contact,
+            &old.caller_from_uri,
+            &old.caller_from_tag,
+            &old.caller_to_uri,
+            &old.caller_tag,
+            &state.original_call_id,
+            old.cseq,
+        )
+        .await;
+
+        // 2) 旧被叫（B2BUA 以主叫身份）
+        if let Some(old_sink) = old.sink.clone() {
+            let old_contact = old.contact.clone().unwrap_or_else(|| {
+                registered_contact_uri(&old.ext, &self.domain, &self.registrar)
+            });
+            self.send_dialog_bye(
+                &old_sink,
+                &old_contact,
+                &old.from_uri,
+                &old.from_tag,
+                &old.to_uri,
+                &old.to_tag,
+                &old.call_id,
+                old.cseq,
+            )
+            .await;
+        }
+
+        // 3) 新被叫 leg
+        self.send_dialog_bye(
+            &state.target_sink,
+            remote_contact,
+            &state.caller_uri,
+            &state.local_tag,
+            &format!("sip:{}@{}", state.target_ext, self.domain),
+            remote_tag,
+            &state.leg_call_id,
+            state.invite_cseq + 1,
+        )
+        .await;
+    }
+
+    /// 初始呼叫媒体中继启动失败：向主叫与被叫发送 BYE 后清理
+    async fn abort_established_call(&self, call_id: &str) {
+        let snap = {
+            let calls = self.active_calls.read().unwrap();
+            calls.get(call_id).map(|call| {
+                let from_uri = original_dialog_uri(
+                    &call.original_invite,
+                    "From",
+                    &call.caller_ext,
+                    &self.domain,
+                );
+                let to_uri = original_dialog_uri(
+                    &call.original_invite,
+                    "To",
+                    &call.callee_ext,
+                    &self.domain,
+                );
+                let caller_contact = call.caller_remote_contact.clone().unwrap_or_else(|| {
+                    registered_contact_uri(&call.caller_ext, &self.domain, &self.registrar)
+                });
+                let callee_contact = call.callee_remote_contact.clone().unwrap_or_else(|| {
+                    registered_contact_uri(&call.callee_ext, &self.domain, &self.registrar)
+                });
+                (
+                    call.caller_sink.clone(),
+                    caller_contact,
+                    call.callee_sink.clone(),
+                    callee_contact,
+                    call.caller_tag.clone(),
+                    call.callee_tag.clone().unwrap_or_default(),
+                    from_uri,
+                    to_uri,
+                    cseq_number(&call.original_invite).unwrap_or(1) + 1,
+                )
+            })
+        };
+        if let Some((
+            caller_sink,
+            caller_contact,
+            callee_sink,
+            callee_contact,
+            caller_tag,
+            callee_tag,
+            from_uri,
+            to_uri,
+            cseq,
+        )) = snap
+        {
+            self.send_dialog_bye(
+                &caller_sink,
+                &caller_contact,
+                &to_uri,
+                &callee_tag,
+                &from_uri,
+                &caller_tag,
+                call_id,
+                cseq,
+            )
+            .await;
+            if let Some(sink) = callee_sink {
+                self.send_dialog_bye(
+                    &sink,
+                    &callee_contact,
+                    &from_uri,
+                    &caller_tag,
+                    &to_uri,
+                    &callee_tag,
+                    call_id,
+                    cseq,
+                )
+                .await;
+            }
+        }
+        self.cleanup_call(call_id);
+    }
+
+    /// 目标分机 200 OK 不可用（缺少 tag/SRTP 不兼容）时 ACK+BYE 新 leg 并通知 REFER 发起方失败
+    async fn fail_transfer_answered(
+        &self,
+        state: &TransferState,
+        response_text: &str,
+        status_line: &str,
+    ) {
+        let remote_tag = parser::extract_to_tag(response_text).unwrap_or_default();
+        let remote_contact = parser::extract_contact_uri(response_text)
+            .unwrap_or_else(|| state.target_uri.clone());
+        let ack = build_in_dialog_request(
+            "ACK",
+            &remote_contact,
+            &state.caller_uri,
+            &state.local_tag,
+            &format!("sip:{}@{}", state.target_ext, self.domain),
+            &remote_tag,
+            &state.leg_call_id,
+            state.invite_cseq,
+            state.target_sink.transport(),
+            &self.domain,
+            &state.local_contact_uri,
+            &[],
+            None,
+            "",
+        );
+        let _ = state.target_sink.send(ack.into_bytes()).await;
+        let bye = build_in_dialog_request(
+            "BYE",
+            &remote_contact,
+            &state.caller_uri,
+            &state.local_tag,
+            &format!("sip:{}@{}", state.target_ext, self.domain),
+            &remote_tag,
+            &state.leg_call_id,
+            state.invite_cseq + 1,
+            state.target_sink.transport(),
+            &self.domain,
+            &state.local_contact_uri,
+            &[],
+            None,
+            "",
+        );
+        let _ = state.target_sink.send(bye.into_bytes()).await;
+        self.send_transfer_notify(&state.leg_call_id, status_line).await;
+        self.pending_transfers
+            .write()
+            .unwrap()
+            .remove(&state.leg_call_id);
+    }
+
+    /// 启动媒体中继，并等待 UDP 端口绑定结果
+    async fn start_media_relay(&self, call_id: &str) -> Result<(), String> {
+        let params = {
+            let calls = self.active_calls.read().unwrap();
+            let Some(call) = calls.get(call_id) else {
+                return Err(format!("呼叫不存在: {}", call_id));
+            };
             // 根据被叫 answer 中选定的套件，选择对应的本地加密套件（被叫选 GCM 时使用 GCM 实例）
             let callee_encrypt_crypto = match call.callee_remote_crypto.as_ref().map(|c| c.suite())
             {
@@ -1093,32 +2295,69 @@ impl Router {
                     .or_else(|| call.callee_local_crypto.clone()),
                 _ => call.callee_local_crypto.clone(),
             };
-            let callee_decrypt_crypto = call.callee_remote_crypto.clone();
-            let caller_encrypt_crypto = call.caller_local_crypto.clone();
-            let caller_media_addr = call.caller_media_addr;
-            let callee_media_addr = call.callee_media_addr;
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            self.media_manager.register_shutdown(call_id, shutdown_tx);
+            tracing::info!(
+                "启动 SRTP B2BUA 媒体中继: Call-ID={}, 主叫端口={}, 被叫端口={}, 主叫初始远端={:?}, 被叫初始远端={:?}, 被叫加密套件={:?}, 被叫解密套件={:?}",
+                call_id,
+                call.caller_relay_port,
+                call.callee_relay_port,
+                call.caller_media_addr,
+                call.callee_media_addr,
+                callee_encrypt_crypto.as_ref().map(|c| c.suite_name()),
+                call.callee_remote_crypto.as_ref().map(|c| c.suite_name())
+            );
+            RelayStartParams {
+                call_id: call_id.to_string(),
+                caller_port: call.caller_relay_port,
+                callee_port: call.callee_relay_port,
+                media_addr: self.media_addr.clone(),
+                caller_decrypt_crypto: call.caller_remote_crypto.clone(),
+                callee_encrypt_crypto,
+                callee_decrypt_crypto: call.callee_remote_crypto.clone(),
+                caller_encrypt_crypto: call.caller_local_crypto.clone(),
+                caller_media_addr: call.caller_media_addr,
+                callee_media_addr: call.callee_media_addr,
+            }
+        };
 
-            tokio::spawn(async move {
-                if let Err(e) = crate::media::relay::run_relay(
-                    &call_id_clone,
-                    &media_addr,
-                    caller_port,
-                    callee_port,
-                    caller_decrypt_crypto,
-                    callee_encrypt_crypto,
-                    callee_decrypt_crypto,
-                    caller_encrypt_crypto,
-                    caller_media_addr,
-                    callee_media_addr,
-                    shutdown_rx,
-                )
-                .await
-                {
-                    tracing::error!("媒体中继错误 ({}): {}", call_id_clone, e);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        self.media_manager.register_shutdown(call_id, shutdown_tx);
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<crate::media::relay::LearnedAddrs>();
+        self.media_manager.register_completion(call_id, done_rx);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+
+        tokio::spawn(async move {
+            let learned = match crate::media::relay::run_relay(
+                &params.call_id,
+                &params.media_addr,
+                params.caller_port,
+                params.callee_port,
+                params.caller_decrypt_crypto,
+                params.callee_encrypt_crypto,
+                params.callee_decrypt_crypto,
+                params.caller_encrypt_crypto,
+                params.caller_media_addr,
+                params.callee_media_addr,
+                shutdown_rx,
+                Some(ready_tx),
+            )
+            .await
+            {
+                Ok(addrs) => addrs,
+                Err(e) => {
+                    tracing::error!("媒体中继错误 ({}): {}", params.call_id, e);
+                    (None, None)
                 }
-            });
+            };
+            // 通知等待方：中继任务已退出、UDP 端口已释放
+            let _ = done_tx.send(learned);
+        });
+
+        match tokio::time::timeout(std::time::Duration::from_secs(3), ready_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("媒体中继任务在绑定端口前退出".to_string()),
+            Err(_) => Err("媒体中继启动超时（等待 UDP 端口绑定）".to_string()),
         }
     }
 
@@ -1127,6 +2366,55 @@ impl Router {
         let mut calls = self.active_calls.write().unwrap();
         if calls.remove(call_id).is_some() {
             tracing::info!("清理呼叫: {}", call_id);
+            // 清理该呼叫的转接映射与尚未完成的新被叫 leg
+            let mut pending_to_cancel = Vec::new();
+            {
+                let mut pending = self.pending_transfers.write().unwrap();
+                let keys: Vec<String> = pending
+                    .iter()
+                    .filter(|(_, st)| st.original_call_id == call_id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in keys {
+                    if let Some(st) = pending.remove(&key) {
+                        // 已收到 200 OK 的 leg 不能再发 CANCEL（INVITE 事务已终态）
+                        if !st.answered {
+                            pending_to_cancel.push(st);
+                        }
+                    }
+                }
+            }
+            {
+                let mut legs = self.transferred_legs.write().unwrap();
+                legs.retain(|_, orig| orig != call_id);
+            }
+            self.completed_transfers
+                .write()
+                .unwrap()
+                .retain(|_, done| done.original_call_id != call_id);
+            for st in pending_to_cancel {
+                // 尽力取消正在振铃的新 leg，避免目标分机继续响铃
+                let cancel = build_in_dialog_request_with_branch(
+                    Some(&st.invite_branch),
+                    "CANCEL",
+                    &st.target_uri,
+                    &st.caller_uri,
+                    &st.local_tag,
+                    &format!("sip:{}@{}", st.target_ext, self.domain),
+                    "",
+                    &st.leg_call_id,
+                    st.invite_cseq,
+                    st.target_sink.transport(),
+                    &self.domain,
+                    &st.local_contact_uri,
+                    &[],
+                    None,
+                    "",
+                );
+                tokio::spawn(async move {
+                    let _ = st.target_sink.send(cancel.into_bytes()).await;
+                });
+            }
             // 释放媒体中继端口
             self.media_manager.remove_session(call_id);
         }
@@ -1369,6 +2657,145 @@ fn build_outbound_request_inner(
     result
 }
 
+/// 构造一条对话内 SIP 请求（新 Via branch、完整对话标识）
+///
+/// 用于盲转场景：minghe 作为 UAC 向新被叫 leg 发起 INVITE/ACK/BYE/CANCEL，
+/// 以及向 REFER 发起方发送 NOTIFY。空 `to_tag` 时不写 tag 参数（初始 INVITE/CANCEL）。
+#[allow(clippy::too_many_arguments)]
+fn build_in_dialog_request(
+    method: &str,
+    request_uri: &str,
+    from_uri: &str,
+    from_tag: &str,
+    to_uri: &str,
+    to_tag: &str,
+    call_id: &str,
+    cseq: u32,
+    transport: Transport,
+    domain: &str,
+    contact_uri: &str,
+    extra_headers: &[(&str, String)],
+    body: Option<&str>,
+    content_type: &str,
+) -> String {
+    build_in_dialog_request_with_branch(
+        None,
+        method,
+        request_uri,
+        from_uri,
+        from_tag,
+        to_uri,
+        to_tag,
+        call_id,
+        cseq,
+        transport,
+        domain,
+        contact_uri,
+        extra_headers,
+        body,
+        content_type,
+    )
+}
+
+/// 与 [`build_in_dialog_request`] 相同，但可指定 Via branch。
+///
+/// RFC 3261 要求 CANCEL 与非 2xx 最终响应的 ACK 复用 INVITE 的 top Via branch，
+/// 2xx ACK 以及 BYE/NOTIFY 等新事务则传 `None` 生成新 branch。
+#[allow(clippy::too_many_arguments)]
+fn build_in_dialog_request_with_branch(
+    branch: Option<&str>,
+    method: &str,
+    request_uri: &str,
+    from_uri: &str,
+    from_tag: &str,
+    to_uri: &str,
+    to_tag: &str,
+    call_id: &str,
+    cseq: u32,
+    transport: Transport,
+    domain: &str,
+    contact_uri: &str,
+    extra_headers: &[(&str, String)],
+    body: Option<&str>,
+    content_type: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("{} {} SIP/2.0\r\n", method, request_uri));
+    let branch = branch
+        .map(|b| b.to_string())
+        .unwrap_or_else(parser::generate_branch);
+    out.push_str(&format!(
+        "Via: SIP/2.0/{} {};branch={}\r\n",
+        transport.via_token(),
+        domain,
+        branch
+    ));
+    out.push_str("Max-Forwards: 70\r\n");
+    out.push_str(&format!("From: <{}>;tag={}\r\n", from_uri, from_tag));
+    if to_tag.is_empty() {
+        out.push_str(&format!("To: <{}>\r\n", to_uri));
+    } else {
+        out.push_str(&format!("To: <{}>;tag={}\r\n", to_uri, to_tag));
+    }
+    out.push_str(&format!("Call-ID: {}\r\n", call_id));
+    out.push_str(&format!("CSeq: {} {}\r\n", cseq, method));
+    if !contact_uri.is_empty() {
+        out.push_str(&format!("Contact: <{}>\r\n", contact_uri));
+    }
+    for (name, value) in extra_headers {
+        out.push_str(&format!("{}: {}\r\n", name, value));
+    }
+    let body_str = body.unwrap_or("");
+    if !body_str.is_empty() {
+        let ctype = if content_type.is_empty() {
+            "application/sdp"
+        } else {
+            content_type
+        };
+        out.push_str(&format!("Content-Type: {}\r\n", ctype));
+    }
+    out.push_str(&format!("Content-Length: {}\r\n\r\n", body_str.len()));
+    out.push_str(body_str);
+    out
+}
+
+/// 构造盲转新被叫 leg 的 2xx ACK（新事务，使用新的 Via branch）
+fn build_transfer_ack(
+    state: &TransferState,
+    domain: &str,
+    remote_contact: &str,
+    remote_tag: &str,
+) -> String {
+    build_in_dialog_request(
+        "ACK",
+        remote_contact,
+        &state.caller_uri,
+        &state.local_tag,
+        &format!("sip:{}@{}", state.target_ext, domain),
+        remote_tag,
+        &state.leg_call_id,
+        state.invite_cseq,
+        state.target_sink.transport(),
+        domain,
+        &state.local_contact_uri,
+        &[],
+        None,
+        "",
+    )
+}
+
+/// 从原始 INVITE 的指定头部提取对话 URI，缺失时回退到 sip:<ext>@<domain>
+fn original_dialog_uri(original_invite: &str, header: &str, ext: &str, domain: &str) -> String {
+    parser::extract_uri_from_header(original_invite, header)
+        .unwrap_or_else(|| format!("sip:{}@{}", ext, domain))
+}
+
+/// 提取 CSeq 序号（第一个 token），用于构造同一对话内后续请求
+fn cseq_number(msg: &str) -> Option<u32> {
+    parser::extract_header_value(msg, "CSeq")
+        .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse::<u32>().ok()))
+}
+
 fn build_forwarded_invite_response(
     original_invite: &str,
     callee_response: &str,
@@ -1539,59 +2966,138 @@ fn ensure_answer_crypto_not_last_line(sdp: &str) -> String {
     format!("{}\r\na=ptime:20\r\n", trimmed)
 }
 
+/// 提取 SDP 中与编码协商相关的摘要（m=audio 行 + rtpmap/fmtp），
+/// 不包含 a=crypto / inline 密钥，可安全写入日志。
+fn sdp_codec_summary(sdp: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_audio = false;
+    for line in sdp.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("m=") {
+            in_audio = trimmed.starts_with("m=audio");
+        }
+        if in_audio
+            && (trimmed.starts_with("m=audio")
+                || trimmed.starts_with("a=rtpmap:")
+                || trimmed.starts_with("a=fmtp:"))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.join("\n")
+}
+
 /// 补全 SDP 中缺失的 `a=rtpmap` 映射
 ///
-/// 部分老终端在 answer 中回声了 offer 中的 payload type 但未提供对应的
-/// `a=rtpmap` 行（如 DTMF 101 或自定义 codec 102 等动态 payload type），
-/// 严格客户端（MicroSIP/Bria 的 PJSIP 栈）会因找不到映射而拒绝 SDP 协商。
-/// 这里对无映射的动态 payload type（>95）补一行 `unknown/8000` 占位，
-/// 使解析器能通过，实际通话中不会使用该 codec。
-fn fill_missing_rtpmap(sdp: &str) -> String {
-    let mut in_audio = false;
-    let mut audio_pts: Vec<u16> = Vec::new();
-    let mut rtpmap_pts: std::collections::HashSet<u16> = std::collections::HashSet::new();
+/// 部分终端在 answer 中回声了 offer 的动态 payload type（如 DTMF 101 或
+/// 自定义 codec 102）但未提供对应的 `a=rtpmap` 行。这里从原始 offer 的
+/// 音频段恢复真实映射，并插入 answer 的音频段内；不伪造 unknown/8000，
+/// 避免破坏编码/DTMF 协商或在多 m= 段 SDP 中插入到错误的媒体段。
+fn fill_missing_rtpmap(sdp: &str, offer_sdp: &str) -> String {
+    use std::collections::{HashMap, HashSet};
 
-    for line in sdp.lines() {
-        if line.starts_with("m=") {
-            in_audio = line.starts_with("m=audio");
-        }
-        if in_audio {
-            if let Some(rest) = line.trim().strip_prefix("a=rtpmap:") {
-                if let Some(pt) = rest.split_whitespace().next() {
-                    if let Ok(num) = pt.parse::<u16>() {
-                        rtpmap_pts.insert(num);
-                    }
+    // 从 offer 音频段收集 pt -> rtpmap 行
+    let mut offer_map: HashMap<u16, String> = HashMap::new();
+    {
+        let mut in_audio = false;
+        for line in offer_sdp.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("m=") {
+                in_audio = trimmed.starts_with("m=audio");
+                continue;
+            }
+            if !in_audio {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("a=rtpmap:") {
+                if let Some(pt) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                {
+                    offer_map
+                        .entry(pt)
+                        .or_insert_with(|| trimmed.to_string());
                 }
             }
         }
-        if in_audio && line.starts_with("m=audio") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                for pt_str in &parts[3..] {
-                    if let Ok(num) = pt_str.parse::<u16>() {
-                        audio_pts.push(num);
+    }
+    if offer_map.is_empty() {
+        return sdp.to_string();
+    }
+
+    let lines: Vec<&str> = sdp.lines().collect();
+    let mut audio_start: Option<usize> = None;
+    let mut audio_end = lines.len();
+    let mut audio_pts: Vec<u16> = Vec::new();
+    let mut existing: HashSet<u16> = HashSet::new();
+    {
+        let mut in_audio = false;
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("m=") {
+                if in_audio {
+                    audio_end = i;
+                }
+                in_audio = trimmed.starts_with("m=audio");
+                if in_audio {
+                    audio_start = Some(i);
+                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                    if parts.len() >= 4 {
+                        for pt_str in &parts[3..] {
+                            if let Ok(num) = pt_str.parse::<u16>() {
+                                audio_pts.push(num);
+                            }
+                        }
                     }
+                }
+                continue;
+            }
+            if !in_audio {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("a=rtpmap:") {
+                if let Some(pt) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                {
+                    existing.insert(pt);
                 }
             }
         }
+    }
+    if audio_start.is_none() {
+        return sdp.to_string();
     }
 
     let missing: Vec<u16> = audio_pts
         .into_iter()
-        .filter(|pt| *pt > 95 && !rtpmap_pts.contains(pt))
+        .filter(|pt| *pt > 95 && !existing.contains(pt) && offer_map.contains_key(pt))
         .collect();
-
     if missing.is_empty() {
         return sdp.to_string();
     }
 
-    let mut result = sdp
-        .trim_end_matches('\n')
-        .trim_end_matches('\r')
-        .to_string();
-    for pt in &missing {
-        result.push_str(&format!("\r\na=rtpmap:{} unknown/8000", pt));
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + missing.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i == audio_end {
+            for pt in &missing {
+                if let Some(mapping) = offer_map.get(pt) {
+                    out.push(mapping.clone());
+                }
+            }
+        }
+        out.push((*line).to_string());
     }
+    if audio_end == lines.len() {
+        for pt in &missing {
+            if let Some(mapping) = offer_map.get(pt) {
+                out.push(mapping.clone());
+            }
+        }
+    }
+    let mut result = out.join("\r\n");
     result.push_str("\r\n");
     result
 }
@@ -1628,8 +3134,11 @@ fn extract_srtp_crypto_from_sdp(sdp: &str) -> Option<(u32, SrtpCryptoSuite)> {
                         }
                     }
                     None => {
-                        tracing::warn!(
-                            "拒绝不支持的 SRTP crypto suite '{}': 当前仅支持 AES_CM_128_HMAC_SHA1_80 与 AEAD_AES_128_GCM",
+                        // 常见：手机 offer 同时携带 AES_256/AES_192 等本服务不支持的
+                        // 套件。只要 offer 中还有受支持的套件就会继续协商，此处降为
+                        // debug 避免日志看起来像呼叫被拒绝。
+                        tracing::debug!(
+                            "忽略不支持的 SRTP crypto suite '{}'（当前支持 AES_CM_128_HMAC_SHA1_80 与 AEAD_AES_128_GCM）",
                             suite
                         );
                     }
@@ -2280,6 +3789,9 @@ Content-Length: {}\r\n\r\n{body}",
             caller_relay_port: 0,
             callee_relay_port: 0,
             relay_started: true,
+            callee_leg_call_id: None,
+            callee_leg_local_tag: None,
+            callee_leg_remote_tag: None,
         };
         router.active_calls.write().unwrap().insert(call_id.to_string(), call);
     }
@@ -3003,6 +4515,1148 @@ Content-Length: {}\r\n\r\n{body}",
             text.contains("X-VSA-Dial: 01000\r\n"),
             "前导零号码应走中继并原样透传，实际:\n{}",
             text
+        );
+    }
+
+    /// 构造一条可转接的已建立呼叫（含原始 INVITE SDP 与 SRTP 参数）
+    fn insert_transferable_call(
+        router: &Router,
+        call_id: &str,
+        caller_ext: &str,
+        caller_tag: &str,
+        callee_ext: &str,
+        callee_tag: &str,
+        caller_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        callee_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        caller_port: u16,
+        callee_port: u16,
+    ) {
+        let original_invite = build_invite_with_sdp(call_id, callee_ext, caller_ext, "");
+        let call = CallInfo {
+            call_id: call_id.to_string(),
+            caller_ext: caller_ext.to_string(),
+            callee_ext: callee_ext.to_string(),
+            caller_tag: caller_tag.to_string(),
+            callee_tag: Some(callee_tag.to_string()),
+            caller_remote_contact: Some(format!("sip:{}@caller-device.invalid", caller_ext)),
+            callee_remote_contact: Some(format!("sip:{}@callee-device.invalid", callee_ext)),
+            state: CallState::Established,
+            original_invite,
+            caller_sink: ConnectionSink::Stream(caller_tx),
+            callee_sink: Some(ConnectionSink::Stream(callee_tx)),
+            caller_remote_crypto: Some(SrtpCryptoSuite::new()),
+            caller_remote_crypto_tag: 1,
+            caller_local_crypto: Some(SrtpCryptoSuite::new()),
+            callee_remote_crypto: Some(SrtpCryptoSuite::new()),
+            callee_local_crypto: Some(SrtpCryptoSuite::new()),
+            callee_local_crypto_gcm: Some(SrtpCryptoSuite::new_with_suite(
+                SrtpSuite::AeadAes128Gcm,
+            )),
+            caller_media_addr: Some("127.0.0.1:40000".parse().unwrap()),
+            callee_media_addr: Some("127.0.0.1:40002".parse().unwrap()),
+            caller_relay_port: caller_port,
+            callee_relay_port: callee_port,
+            relay_started: true,
+            callee_leg_call_id: None,
+            callee_leg_local_tag: None,
+            callee_leg_remote_tag: None,
+        };
+        router
+            .active_calls
+            .write()
+            .unwrap()
+            .insert(call_id.to_string(), call);
+    }
+
+    fn build_refer(
+        call_id: &str,
+        from_ext: &str,
+        from_tag: &str,
+        to_ext: &str,
+        to_tag: &str,
+        refer_to: &str,
+    ) -> String {
+        format!(
+            "REFER sip:{to_ext}@example.com SIP/2.0\r\n\
+Via: SIP/2.0/TLS client.invalid;branch=z9hG4bK-refer-{call_id}\r\n\
+From: <sip:{from_ext}@example.com>;tag={from_tag}\r\n\
+To: <sip:{to_ext}@example.com>;tag={to_tag}\r\n\
+Call-ID: {call_id}\r\n\
+CSeq: 2 REFER\r\n\
+Refer-To: <{refer_to}>\r\n\
+Content-Length: 0\r\n\r\n"
+        )
+    }
+
+    fn build_transfer_200_ok(
+        leg_call_id: &str,
+        from_tag: &str,
+        to_uri: &str,
+        to_tag: &str,
+        contact: &str,
+    ) -> String {
+        let body = concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 127.0.0.1\r\n",
+            "s=-\r\n",
+            "c=IN IP4 127.0.0.1\r\n",
+            "t=0 0\r\n",
+            "m=audio 40000 RTP/SAVP 0 101\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+            "a=rtpmap:101 telephone-event/8000\r\n",
+            "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n",
+            "a=ptime:20\r\n",
+        );
+        format!(
+            "SIP/2.0 200 OK\r\n\
+Via: SIP/2.0/TLS target.invalid;branch=z9hG4bK-ok\r\n\
+From: <sip:1001@example.com>;tag={from_tag}\r\n\
+To: <{to_uri}>;tag={to_tag}\r\n\
+Call-ID: {leg_call_id}\r\n\
+CSeq: 1 INVITE\r\n\
+Contact: <{contact}>\r\n\
+Content-Type: application/sdp\r\n\
+Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn refer_to_unregistered_target_returns_404() {
+        let (router, caller_tx, _caller_rx, callee_tx, _callee_rx) = test_router_with_sinks();
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-404",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45300,
+            45302,
+        );
+        let refer = build_refer(
+            "cid-refer-404",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (resp, leg) = router.handle_refer(&refer, "1002").await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(404)
+        );
+        assert!(leg.is_none());
+        assert!(router.pending_transfers.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refer_with_unknown_from_tag_rejected_481() {
+        let (router, caller_tx, _caller_rx, callee_tx, _callee_rx) = test_router_with_sinks();
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-481",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45310,
+            45312,
+        );
+        let refer = build_refer(
+            "cid-refer-481",
+            "1002",
+            "attacker-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (resp, leg) = router.handle_refer(&refer, "1002").await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(481)
+        );
+        assert!(leg.is_none());
+    }
+
+    #[tokio::test]
+    async fn refer_to_self_or_peer_rejected_403() {
+        let (router, caller_tx, _caller_rx, callee_tx, _callee_rx) = test_router_with_sinks();
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-self",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45320,
+            45322,
+        );
+        for target in ["1001", "1002"] {
+            let refer = build_refer(
+                "cid-refer-self",
+                "1002",
+                "callee-tag",
+                "1001",
+                "caller-tag",
+                &format!("sip:{}@example.com", target),
+            );
+            let (resp, leg) = router.handle_refer(&refer, "1002").await;
+            assert_eq!(
+                parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+                Some(403)
+            );
+            assert!(leg.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn refer_from_callee_dials_target_and_notifies() {
+        let (router, caller_tx, _caller_rx, callee_tx, mut callee_rx) = test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-dial",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45330,
+            45332,
+        );
+        let refer = build_refer(
+            "cid-refer-dial",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (resp, leg) = router.handle_refer(&refer, "1002").await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(202)
+        );
+        let leg = leg.expect("202 应返回新 leg Call-ID");
+        assert_eq!(router.pending_transfers.read().unwrap().len(), 1);
+
+        router.begin_refer_transfer(&leg).await;
+
+        let notify = String::from_utf8(callee_rx.try_recv().unwrap()).unwrap();
+        assert!(notify.starts_with("NOTIFY "), "应先收到 NOTIFY，实际:\n{}", notify);
+        assert!(notify.contains("Event: refer\r\n"));
+        assert!(notify.contains("Subscription-State: active\r\n"));
+        assert!(notify.contains("SIP/2.0 100 Trying"));
+        assert!(notify.contains(&format!("Call-ID: cid-refer-dial\r\n")));
+
+        let invite = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(invite.starts_with("INVITE sip:1003@target.invalid"), "实际:\n{}", invite);
+        assert!(invite.contains(&format!("Call-ID: {}\r\n", leg)));
+        assert!(invite.contains("RTP/SAVP"));
+        assert!(invite.contains("a=crypto:"));
+        assert!(invite.contains("Content-Type: application/sdp"));
+    }
+
+    #[tokio::test]
+    async fn transfer_answered_switches_callee_and_forwards_bye_to_caller() {
+        let (router, caller_tx, mut caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-full",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45340,
+            45342,
+        );
+        let refer = build_refer(
+            "cid-refer-full",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (resp, leg) = router.handle_refer(&refer, "1002").await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(202)
+        );
+        let leg = leg.expect("应返回新 leg Call-ID");
+        router.begin_refer_transfer(&leg).await;
+        let _notify_100 = callee_rx.try_recv().unwrap();
+        let invite = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        let local_tag = parser::extract_from_tag(&invite).expect("新 INVITE 应带 From tag");
+
+        // 目标分机 1003 应答 200 OK（带兼容 SRTP）
+        let ok = build_transfer_200_ok(
+            &leg,
+            &local_tag,
+            "sip:1003@example.com",
+            "target-tag",
+            "sip:1003@target.invalid;transport=tls",
+        );
+        router.handle_callee_response(&ok).await;
+
+        // 目标收到 ACK
+        let ack = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(ack.starts_with("ACK sip:1003@target.invalid"), "实际:\n{}", ack);
+        assert!(ack.contains("To: <sip:1003@example.com>;tag=target-tag\r\n"));
+        assert!(ack.contains(&format!("Call-ID: {}\r\n", leg)));
+
+        // REFER 发起方收到 NOTIFY 200 与 BYE
+        let notify = String::from_utf8(callee_rx.try_recv().unwrap()).unwrap();
+        assert!(notify.starts_with("NOTIFY "));
+        assert!(notify.contains("SIP/2.0 200 OK"));
+        assert!(notify.contains("Subscription-State: terminated;reason=noresource\r\n"));
+        let old_bye = String::from_utf8(callee_rx.try_recv().unwrap()).unwrap();
+        assert!(old_bye.starts_with("BYE "), "旧被叫应收到 BYE，实际:\n{}", old_bye);
+        assert!(old_bye.contains("Call-ID: cid-refer-full\r\n"));
+        assert!(old_bye.contains("To: <sip:1002@example.com>;tag=callee-tag\r\n"));
+
+        // 原呼叫被叫侧已切换到 1003
+        {
+            let calls = router.active_calls.read().unwrap();
+            let call = calls.get("cid-refer-full").unwrap();
+            assert_eq!(call.callee_ext, "1003");
+            assert_eq!(call.callee_leg_call_id.as_deref(), Some(leg.as_str()));
+            assert_eq!(call.callee_leg_remote_tag.as_deref(), Some("target-tag"));
+            assert!(router
+                .transferred_legs
+                .read()
+                .unwrap()
+                .contains_key(&leg));
+        }
+
+        // 目标 1003 挂断（新 leg Call-ID）→ 按原主叫对话标识转发 BYE 给 1001
+        let target_bye = format!(
+            "BYE sip:1001@example.com SIP/2.0\r\n\
+Via: SIP/2.0/TLS target.invalid;branch=z9hG4bK-bye\r\n\
+From: <sip:1003@example.com>;tag=target-tag\r\n\
+To: <sip:1001@example.com>;tag={local_tag}\r\n\
+Call-ID: {leg}\r\n\
+CSeq: 2 BYE\r\n\
+Content-Length: 0\r\n\r\n"
+        );
+        let resp = router.handle_bye(&target_bye, "1003").await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(200)
+        );
+        let caller_bye = String::from_utf8(caller_rx.try_recv().unwrap()).unwrap();
+        assert!(caller_bye.starts_with("BYE sip:1001@caller-device.invalid"), "实际:\n{}", caller_bye);
+        assert!(caller_bye.contains("Call-ID: cid-refer-full\r\n"));
+        assert!(caller_bye.contains("From: <sip:1002@example.com>;tag=callee-tag\r\n"));
+        assert!(caller_bye.contains("To: <sip:1001@example.com>;tag=caller-tag\r\n"));
+        assert!(router.active_calls.read().unwrap().is_empty());
+        assert!(router.transferred_legs.read().unwrap().is_empty());
+    }
+
+    fn build_transfer_failure_response(
+        status_code: u16,
+        reason: &str,
+        leg_call_id: &str,
+        from_tag: &str,
+        to_uri: &str,
+        to_tag: &str,
+    ) -> String {
+        format!(
+            "SIP/2.0 {status_code} {reason}\r\n\
+Via: SIP/2.0/TLS target.invalid;branch=z9hG4bK-fail\r\n\
+From: <sip:1001@example.com>;tag={from_tag}\r\n\
+To: <{to_uri}>;tag={to_tag}\r\n\
+Call-ID: {leg_call_id}\r\n\
+CSeq: 1 INVITE\r\n\
+Content-Length: 0\r\n\r\n"
+        )
+    }
+
+    /// 修复2：盲转新 leg 的非 2xx ACK 必须复用 INVITE 的 Via branch
+    #[tokio::test]
+    async fn transfer_non_2xx_ack_reuses_invite_branch() {
+        let (router, caller_tx, _caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-fail",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45400,
+            45402,
+        );
+        let refer = build_refer(
+            "cid-refer-fail",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (resp, leg) = router.handle_refer(&refer, "1002").await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(202)
+        );
+        let leg = leg.unwrap();
+        router.begin_refer_transfer(&leg).await;
+        let _notify_100 = callee_rx.try_recv().unwrap();
+        let invite = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        let invite_branch = parser::extract_via_branch(&invite).unwrap();
+        let local_tag = parser::extract_from_tag(&invite).unwrap();
+
+        let busy = build_transfer_failure_response(
+            486,
+            "Busy Here",
+            &leg,
+            &local_tag,
+            "sip:1003@example.com",
+            "target-tag",
+        );
+        router.handle_callee_response(&busy).await;
+
+        let ack = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(ack.starts_with("ACK "), "实际:\n{}", ack);
+        assert_eq!(
+            parser::extract_via_branch(&ack).as_deref(),
+            Some(invite_branch.as_str()),
+            "非 2xx ACK 必须复用 INVITE branch，实际:\n{}",
+            ack
+        );
+        let notify = String::from_utf8(callee_rx.try_recv().unwrap()).unwrap();
+        assert!(notify.contains("SIP/2.0 486 Busy Here"));
+        assert!(router.pending_transfers.read().unwrap().is_empty());
+    }
+
+    /// 修复2：清理尚未应答的盲转 leg 时，CANCEL 必须复用 INVITE 的 Via branch
+    #[tokio::test]
+    async fn cleanup_pending_transfer_cancel_reuses_invite_branch() {
+        let (router, caller_tx, _caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-cancel",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45410,
+            45412,
+        );
+        let refer = build_refer(
+            "cid-refer-cancel",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (_resp, leg) = router.handle_refer(&refer, "1002").await;
+        let leg = leg.unwrap();
+        router.begin_refer_transfer(&leg).await;
+        let _notify_100 = callee_rx.try_recv().unwrap();
+        let invite = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        let invite_branch = parser::extract_via_branch(&invite).unwrap();
+
+        router.cleanup_call("cid-refer-cancel");
+
+        // cleanup_call 用 tokio::spawn 发送 CANCEL，等待其投递
+        let cancel = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            target_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let cancel = String::from_utf8(cancel).unwrap();
+        assert!(cancel.starts_with("CANCEL "), "实际:\n{}", cancel);
+        assert_eq!(
+            parser::extract_via_branch(&cancel).as_deref(),
+            Some(invite_branch.as_str()),
+            "CANCEL 必须复用 INVITE branch，实际:\n{}",
+            cancel
+        );
+    }
+
+    /// 修复6：已收到 200 OK 的 leg 在 cleanup 时不能再发送 CANCEL
+    #[tokio::test]
+    async fn cleanup_answered_transfer_does_not_send_cancel() {
+        let (router, caller_tx, _caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-answered",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45420,
+            45422,
+        );
+        let refer = build_refer(
+            "cid-refer-answered",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (_resp, leg) = router.handle_refer(&refer, "1002").await;
+        let leg = leg.unwrap();
+        router.begin_refer_transfer(&leg).await;
+        let _notify_100 = callee_rx.try_recv().unwrap();
+        let _invite = target_rx.try_recv().unwrap();
+
+        // 模拟 handle_transfer_answered 已收到 200 OK 并标记 answered
+        {
+            let mut pending = router.pending_transfers.write().unwrap();
+            pending.get_mut(&leg).unwrap().answered = true;
+        }
+        router.cleanup_call("cid-refer-answered");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            target_rx.try_recv().is_err(),
+            "已应答的 leg 不应收到 CANCEL"
+        );
+    }
+
+    /// 修复3+5：转接完成后旧被叫迟到响应被忽略；目标 200 OK 重传时重发 ACK
+    #[tokio::test]
+    async fn transfer_ignores_old_callee_late_response_and_reacks_retransmit() {
+        let (router, caller_tx, mut caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-late",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45430,
+            45432,
+        );
+        let refer = build_refer(
+            "cid-refer-late",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (_resp, leg) = router.handle_refer(&refer, "1002").await;
+        let leg = leg.unwrap();
+        router.begin_refer_transfer(&leg).await;
+        let _notify_100 = callee_rx.try_recv().unwrap();
+        let invite = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        let local_tag = parser::extract_from_tag(&invite).unwrap();
+        let ok = build_transfer_200_ok(
+            &leg,
+            &local_tag,
+            "sip:1003@example.com",
+            "target-tag",
+            "sip:1003@target.invalid;transport=tls",
+        );
+        router.handle_callee_response(&ok).await;
+        let _ack = target_rx.try_recv().unwrap();
+        let _notify_200 = callee_rx.try_recv().unwrap();
+        let _old_bye = callee_rx_drain(&mut callee_rx);
+
+        // 目标重传 200 OK → 应重发 ACK
+        router.handle_callee_response(&ok).await;
+        let reack = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(reack.starts_with("ACK "), "实际:\n{}", reack);
+        assert!(reack.contains(&format!("Call-ID: {}\r\n", leg)));
+
+        // 旧被叫迟到的 200 OK 不应转发给主叫，也不应覆盖新 leg 状态
+        let old_ok = build_transfer_200_ok(
+            "cid-refer-late",
+            "caller-tag",
+            "sip:1002@example.com",
+            "callee-tag",
+            "sip:1002@callee.invalid;transport=tls",
+        );
+        router.handle_callee_response(&old_ok).await;
+        assert!(
+            caller_rx.try_recv().is_err(),
+            "旧被叫的迟到 200 OK 不应转发给主叫"
+        );
+        {
+            let calls = router.active_calls.read().unwrap();
+            let call = calls.get("cid-refer-late").expect("转接通话应保持");
+            assert_eq!(call.callee_ext, "1003");
+            assert_eq!(call.callee_leg_call_id.as_deref(), Some(leg.as_str()));
+        }
+
+        // 旧被叫迟到的失败响应不应拆掉已转接通话
+        let old_fail = build_transfer_failure_response(
+            486,
+            "Busy Here",
+            "cid-refer-late",
+            "caller-tag",
+            "sip:1002@example.com",
+            "callee-tag",
+        );
+        router.handle_callee_response(&old_fail).await;
+        assert!(
+            router.active_calls.read().unwrap().contains_key("cid-refer-late"),
+            "旧被叫迟到 486 不应清理已转接通话"
+        );
+        router.cleanup_call("cid-refer-late");
+    }
+
+    fn callee_rx_drain(
+        rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> String {
+        String::from_utf8(rx.try_recv().unwrap()).unwrap()
+    }
+
+    /// 修复4：转接后由新被叫再次 REFER，NOTIFY 的 To URI 应为当前被叫
+    #[tokio::test]
+    async fn second_refer_from_transferred_callee_uses_current_callee_to_uri() {
+        let (router, caller_tx, _caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(8);
+        let (target2_tx, mut target2_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1004",
+            "sip:1004@target2.invalid;transport=tls",
+            ConnectionSink::Stream(target2_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-twice",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45440,
+            45442,
+        );
+        let refer1 = build_refer(
+            "cid-refer-twice",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (_resp, leg1) = router.handle_refer(&refer1, "1002").await;
+        let leg1 = leg1.unwrap();
+        router.begin_refer_transfer(&leg1).await;
+        let _notify_100 = callee_rx.try_recv().unwrap();
+        let invite1 = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        let local_tag1 = parser::extract_from_tag(&invite1).unwrap();
+        let ok = build_transfer_200_ok(
+            &leg1,
+            &local_tag1,
+            "sip:1003@example.com",
+            "target-tag",
+            "sip:1003@target.invalid;transport=tls",
+        );
+        router.handle_callee_response(&ok).await;
+        let _ack = target_rx.try_recv().unwrap();
+        let _notify_200 = callee_rx.try_recv().unwrap();
+        let _old_bye = callee_rx.try_recv().unwrap();
+
+        // 当前被叫 1003 在新 leg 对话内再次发起 REFER
+        let refer2 = build_refer(
+            &leg1,
+            "1003",
+            "target-tag",
+            "1001",
+            &local_tag1,
+            "sip:1004@example.com",
+        );
+        let (resp, leg2) = router.handle_refer(&refer2, "1003").await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(202)
+        );
+        let leg2 = leg2.unwrap();
+        router.begin_refer_transfer(&leg2).await;
+
+        let notify = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(notify.starts_with("NOTIFY "), "实际:\n{}", notify);
+        assert!(
+            notify.contains("To: <sip:1003@example.com>;tag=target-tag\r\n"),
+            "NOTIFY 的 To 应为当前被叫 1003，实际:\n{}",
+            notify
+        );
+        assert!(notify.contains(&format!("Call-ID: {}\r\n", leg1)));
+        let invite2 = String::from_utf8(target2_rx.try_recv().unwrap()).unwrap();
+        assert!(invite2.starts_with("INVITE "), "实际:\n{}", invite2);
+        assert!(invite2.contains(&format!("Call-ID: {}\r\n", leg2)));
+        router.cleanup_call("cid-refer-twice");
+    }
+
+    /// 二次盲转（C 转 D）：旧被叫 C 本身是前一次转接的新 leg，
+    /// 挂断 C 的 BYE 必须使用 leg1 的 Call-ID / From tag / To tag / To URI；
+    /// 同时重启中继时必须沿用旧中继学习到的主叫 NAT 媒体地址。
+    #[tokio::test]
+    async fn second_transfer_byes_old_callee_with_its_leg_dialog_and_keeps_caller_addr() {
+        let (router, caller_tx, _caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(16);
+        let (target2_tx, mut target2_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1004",
+            "sip:1004@target2.invalid;transport=tls",
+            ConnectionSink::Stream(target2_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-twice-full",
+            "1001",
+            "caller-tag",
+            "1003",
+            "target-tag",
+            caller_tx,
+            target_tx.clone(),
+            45460,
+            45462,
+        );
+
+        // 模拟第一次盲转已完成：当前被叫为 C(1003)，使用 leg1 对话
+        let leg1 = "leg1-cid-second-transfer";
+        let local_tag1 = "local-tag1";
+        {
+            let mut calls = router.active_calls.write().unwrap();
+            let call = calls.get_mut("cid-refer-twice-full").unwrap();
+            call.callee_leg_call_id = Some(leg1.to_string());
+            call.callee_leg_local_tag = Some(local_tag1.to_string());
+            call.callee_leg_remote_tag = Some("target-tag".to_string());
+            call.callee_remote_contact =
+                Some("sip:1003@target.invalid;transport=tls".to_string());
+            call.relay_started = false;
+        }
+        router
+            .transferred_legs
+            .write()
+            .unwrap()
+            .insert(leg1.to_string(), "cid-refer-twice-full".to_string());
+
+        // 模拟旧中继退出时已学习到主叫 NAT 媒体地址
+        let learned_caller: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+        let (learned_tx, learned_rx) =
+            tokio::sync::oneshot::channel::<crate::media::relay::LearnedAddrs>();
+        router
+            .media_manager
+            .register_completion("cid-refer-twice-full", learned_rx);
+        learned_tx.send((Some(learned_caller), None)).unwrap();
+
+        // 第二次盲转 C(1003) -> D(1004)
+        let refer2 = build_refer(
+            &leg1,
+            "1003",
+            "target-tag",
+            "1001",
+            &local_tag1,
+            "sip:1004@example.com",
+        );
+        let (_resp, leg2) = router.handle_refer(&refer2, "1003").await;
+        let leg2 = leg2.unwrap();
+        router.begin_refer_transfer(&leg2).await;
+        let _notify_100_2 = target_rx.try_recv().unwrap();
+        let invite2 = String::from_utf8(target2_rx.try_recv().unwrap()).unwrap();
+        let local_tag2 = parser::extract_from_tag(&invite2).unwrap();
+        // 绑定真实 UDP socket 作为 D 的媒体地址，避免 Windows 下向死端口发包触发 ICMP 重置
+        let dummy_media = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dummy_port = dummy_media.local_addr().unwrap().port();
+        let ok2 = build_transfer_200_ok(
+            &leg2,
+            &local_tag2,
+            "sip:1004@example.com",
+            "target2-tag",
+            "sip:1004@target2.invalid;transport=tls",
+        )
+        .replace("m=audio 40000", &format!("m=audio {}", dummy_port));
+        router.handle_callee_response(&ok2).await;
+        let _ack2 = target2_rx.try_recv().unwrap();
+
+        // C(1003) 收到 NOTIFY 200 OK 和 BYE
+        let notify2 = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(notify2.starts_with("NOTIFY "), "实际:\n{}", notify2);
+        assert!(notify2.contains("SIP/2.0 200 OK"));
+        assert!(notify2.contains(&format!("Call-ID: {}\r\n", leg1)));
+        let bye_c = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(bye_c.starts_with("BYE "), "旧被叫 C 应收到 BYE，实际:\n{}", bye_c);
+        assert!(
+            bye_c.contains(&format!("Call-ID: {}\r\n", leg1)),
+            "BYE 给 C 必须使用 leg1 的 Call-ID，实际:\n{}",
+            bye_c
+        );
+        assert!(
+            bye_c.contains(&format!("From: <sip:1001@example.com>;tag={}\r\n", local_tag1)),
+            "BYE 给 C 的 From tag 必须为 leg1 的本地 tag，实际:\n{}",
+            bye_c
+        );
+        assert!(
+            bye_c.contains("To: <sip:1003@example.com>;tag=target-tag\r\n"),
+            "BYE 给 C 的 To 必须为 C 的对话标识，实际:\n{}",
+            bye_c
+        );
+
+        let calls = router.active_calls.read().unwrap();
+        let call = calls.get("cid-refer-twice-full").unwrap();
+        assert_eq!(call.callee_ext, "1004");
+        assert_eq!(call.callee_leg_call_id.as_deref(), Some(leg2.as_str()));
+        assert_eq!(
+            call.caller_media_addr,
+            Some(learned_caller),
+            "重启中继应沿用旧中继学习到的主叫媒体地址"
+        );
+        drop(calls);
+        router
+            .media_manager
+            .stop_session_and_wait("cid-refer-twice-full")
+            .await;
+        router.cleanup_call("cid-refer-twice-full");
+    }
+
+    /// 修复5：盲转后重启媒体中继失败时通知失败、给三方发 BYE 并清理呼叫
+    #[tokio::test]
+    async fn transfer_relay_restart_failure_notifies_and_byes_all_parties() {
+        // 预先占用端口，使 start_media_relay 绑定失败
+        let _hold1 = std::net::UdpSocket::bind("0.0.0.0:45450").unwrap();
+        let _hold2 = std::net::UdpSocket::bind("0.0.0.0:45452").unwrap();
+        let (router, caller_tx, mut caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_sinks();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(8);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@caller.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@callee.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx.clone()),
+        );
+        register_tls_extension(
+            &router,
+            "1003",
+            "sip:1003@target.invalid;transport=tls",
+            ConnectionSink::Stream(target_tx),
+        );
+        insert_transferable_call(
+            &router,
+            "cid-refer-norelay",
+            "1001",
+            "caller-tag",
+            "1002",
+            "callee-tag",
+            caller_tx,
+            callee_tx,
+            45450,
+            45452,
+        );
+        let refer = build_refer(
+            "cid-refer-norelay",
+            "1002",
+            "callee-tag",
+            "1001",
+            "caller-tag",
+            "sip:1003@example.com",
+        );
+        let (_resp, leg) = router.handle_refer(&refer, "1002").await;
+        let leg = leg.unwrap();
+        router.begin_refer_transfer(&leg).await;
+        let _notify_100 = callee_rx.try_recv().unwrap();
+        let invite = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        let local_tag = parser::extract_from_tag(&invite).unwrap();
+        let ok = build_transfer_200_ok(
+            &leg,
+            &local_tag,
+            "sip:1003@example.com",
+            "target-tag",
+            "sip:1003@target.invalid;transport=tls",
+        );
+        router.handle_callee_response(&ok).await;
+
+        // 目标先收到 ACK，随后收到 BYE
+        let ack = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(ack.starts_with("ACK "), "实际:\n{}", ack);
+        let target_bye = String::from_utf8(target_rx.try_recv().unwrap()).unwrap();
+        assert!(target_bye.starts_with("BYE "), "实际:\n{}", target_bye);
+
+        // REFER 发起方收到 NOTIFY 500 与 BYE
+        let notify_fail = String::from_utf8(callee_rx.try_recv().unwrap()).unwrap();
+        assert!(
+            notify_fail.contains("SIP/2.0 500 Internal Server Error"),
+            "实际:\n{}",
+            notify_fail
+        );
+        let old_bye = String::from_utf8(callee_rx.try_recv().unwrap()).unwrap();
+        assert!(old_bye.starts_with("BYE "), "实际:\n{}", old_bye);
+
+        // 主叫也收到 BYE
+        let caller_bye = String::from_utf8(caller_rx.try_recv().unwrap()).unwrap();
+        assert!(caller_bye.starts_with("BYE "), "实际:\n{}", caller_bye);
+
+        assert!(router.active_calls.read().unwrap().is_empty());
+        assert!(router.pending_transfers.read().unwrap().is_empty());
+        assert!(router.transferred_legs.read().unwrap().is_empty());
+        assert!(router.completed_transfers.read().unwrap().is_empty());
+    }
+
+    /// answer 缺失的动态 PT rtpmap 必须从原始 offer 恢复，并插入 audio 段内；
+    /// 不能伪造 unknown/8000，也不能追加到 video 段末尾。
+    #[test]
+    fn fill_missing_rtpmap_restores_offer_mapping_inside_audio_section() {
+        let offer = concat!(
+            "v=0\r\n",
+            "m=audio 1000 RTP/SAVP 0 101 102\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+            "a=rtpmap:101 telephone-event/8000\r\n",
+            "a=rtpmap:102 opus/48000/2\r\n",
+            "m=video 1002 RTP/SAVP 96\r\n",
+            "a=rtpmap:96 H264/90000\r\n",
+        );
+        let answer = concat!(
+            "v=0\r\n",
+            "m=audio 2000 RTP/SAVP 0 101 102\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+            "m=video 2002 RTP/SAVP 96\r\n",
+            "a=rtpmap:96 H264/90000\r\n",
+        );
+        let fixed = fill_missing_rtpmap(answer, offer);
+        assert!(
+            fixed.contains("a=rtpmap:101 telephone-event/8000"),
+            "应恢复 101 的真实映射:\n{}",
+            fixed
+        );
+        assert!(
+            fixed.contains("a=rtpmap:102 opus/48000/2"),
+            "应恢复 102 的真实映射:\n{}",
+            fixed
+        );
+        assert!(!fixed.contains("unknown/8000"), "不应伪造编码:\n{}", fixed);
+        let audio_pos = fixed.find("m=audio").unwrap();
+        let video_pos = fixed.find("m=video").unwrap();
+        let te_pos = fixed.find("a=rtpmap:101").unwrap();
+        assert!(
+            audio_pos < te_pos && te_pos < video_pos,
+            "rtpmap 应位于 audio 段内:\n{}",
+            fixed
         );
     }
 }
