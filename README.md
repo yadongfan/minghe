@@ -110,6 +110,46 @@ media_addr = "192.168.1.100"     # 必填：客户端可访问的服务器媒体
 1002 = "alice@2026"
 ```
 
+### 中继路由（可选，Android 语音网关）
+
+不配置 `[trunk]` 时保持纯分机 PBX 行为。配置后，号段外号码可通过已注册的 Android 语音网关（如 `android-voice-sip-agent`）拨到蜂窝网络：
+
+```toml
+[[trunk.route]]
+gateway_extension = "1602"            # 必须在分机号段内，且以该分机号注册网关 App
+route_prefixes = ["0", "1", "+"]      # 空数组 = 所有号段外号码都走这条（兜底）
+# sim_slot = 0                        # 可选：Android 逻辑卡槽号（0 起始）；不填用网关默认 SIM
+
+[[trunk.route]]
+gateway_extension = "1603"
+route_prefixes = ["13", "15", "18"]
+sim_slot = 1
+```
+
+也可以只写一条路由简写（不能与 `[[trunk.route]]` 数组同时使用）：
+
+```toml
+[trunk]
+gateway_extension = "1602"
+route_prefixes = ["0", "1", "+"]
+```
+
+路由规则：
+
+- 被叫是已注册分机（含网关分机本身）→ 原分机路由，行为不变；
+- 被叫在分机号段内但未注册 → 仍返回 `404`，不会误拨到蜂窝；
+- 被叫在分机号段外且命中某条路由前缀（最长前缀优先；空数组为兜底）→ 把 INVITE 转发给该路由 `gateway_extension` 的注册 Contact，并注入 `X-VSA-Dial: <被叫号码>`（原样透传，含 `+`）；配置了 `sim_slot` 时再注入 `X-VSA-SIMSLOT: <卡槽号>`；
+- 号段外未命中任何前缀 → `404`；
+- 命中路由但网关未注册/无可用连接，或主叫就是该网关分机（防环路）→ `480`；
+- 仅初始 INVITE 注入 `X-VSA-*`；分机路径保持原样透传（网关蜂窝来电转 SIP 时带的 `X-VSA-SIMSLOT` 不受影响）；
+- 网关分机不在分机号段内、前缀非法或重复、`sim_slot` 超过 `i32` 范围等配置错误会导致启动失败。
+
+网关 App 侧注意：
+
+- SIP 用户名填 `gateway_extension`（如 `1602`），密码与 Minghe 配置一致，传输与 SRTP 按普通分机配置；
+- App 的“允许拨号前缀”留空，或至少包含 `route_prefixes` 允许的前缀；
+- 直接拨网关分机号本身会被 App 回 `404`（网关不是话机），验证中继请拨号段外号码。
+
 ### TLS 证书
 
 | 模式 | 配置 | 说明 |

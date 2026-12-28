@@ -8,6 +8,7 @@
 //! - `message`: 即时消息服务（MESSAGE 在线转发与离线补投）
 //! - `transaction`: 事务管理
 //! - `transport`: 信令传输抽象（TLS/UDP 与统一发送出口）
+//! - `trunk`: 中继路由判定（可选：号段外号码转发到 Android 语音网关）
 
 pub mod message;
 pub mod parser;
@@ -16,3 +17,4 @@ pub mod router;
 pub mod server;
 pub mod transaction;
 pub mod transport;
+pub mod trunk;

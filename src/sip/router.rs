@@ -1,4 +1,4 @@
-﻿//! 呼叫路由模块
+//! 呼叫路由模块
 //!
 //! 处理 INVITE、ACK、BYE、CANCEL 等呼叫相关的 SIP 请求。
 //! 作为 B2BUA（Back-to-Back User Agent）工作，中继信令并管理媒体会话。
@@ -11,7 +11,9 @@ use tokio::net::UdpSocket;
 use super::message::MessageService;
 use super::parser;
 use super::registrar::RegistrarService;
+use super::trunk::{self, TrunkDecision};
 use super::transport::{ConnectionSink, Transport};
+use crate::config::TrunkRoute;
 use crate::media::relay::MediaRelayManager;
 use crate::media::srtp::{parse_crypto_attribute, SrtpCryptoSuite, SrtpSuite};
 
@@ -91,6 +93,12 @@ pub struct Router {
     domain: String,
     /// 媒体地址
     media_addr: String,
+    /// 分机号段起始（含）
+    range_start: u32,
+    /// 分机号段结束（含）
+    range_end: u32,
+    /// 中继路由表（启动时已校验；空 = 关闭中继路由，保持纯分机 PBX 行为）
+    trunk_routes: Vec<TrunkRoute>,
     /// 连接映射：分机号 -> 发送出口（由 server 模块更新，与 MessageService 共享；
     /// 仅 TLS 等有持久连接的分机注册，UDP 分机由 [Router::get_outbound] 按注册表动态反查）
     connection_writers: Arc<RwLock<HashMap<String, ConnectionSink>>>,
@@ -110,6 +118,7 @@ impl Router {
         range_start: u32,
         range_end: u32,
         udp_socket: Option<Arc<UdpSocket>>,
+        trunk_routes: Vec<TrunkRoute>,
     ) -> Self {
         // 发送出口映射由 Router 与 MessageService 共享
         let connection_writers = Arc::new(RwLock::new(HashMap::new()));
@@ -127,6 +136,9 @@ impl Router {
             media_manager,
             domain,
             media_addr,
+            range_start,
+            range_end,
+            trunk_routes,
             connection_writers,
             udp_socket,
             message_service,
@@ -300,23 +312,72 @@ impl Router {
             }
         }
 
-        // 检查被叫是否在线
-        if !self.registrar.is_registered(&callee_ext) {
+        // 路由判定：
+        // 1. 已注册分机（含网关分机本身）→ 原分机路径，行为不变；
+        // 2. 分机号段内但未注册 → 仍返回 404，不会误拨到蜂窝；
+        // 3. 号段外命中中继路由前缀 → 转发给网关分机，插入 X-VSA-Dial / X-VSA-SIMSLOT；
+        // 4. 号段外未命中 → 404（保持现状）。
+        let mut trunk_headers: Option<Vec<(&'static str, String)>> = None;
+        let target_ext: String = if self.registrar.is_registered(&callee_ext) {
+            callee_ext.clone()
+        } else if trunk::is_extension_number(&callee_ext, self.range_start, self.range_end) {
             tracing::warn!(
-                "被叫 {} 不在线或未注册，返回 404: request_uri={:?}, to={:?}, online_count={}",
+                "被叫 {} 在分机号段 {}-{} 内但未注册，返回 404（不走中继）: request_uri={:?}, to={:?}",
+                callee_ext,
+                self.range_start,
+                self.range_end,
+                parser::extract_request_uri(request_text),
+                parser::extract_uri_from_header(request_text, "To"),
+            );
+            return parser::build_response(request_text, 404, "Not Found");
+        } else if let Some(decision) = trunk::decide(&callee_ext, &caller_ext, &self.trunk_routes) {
+            match decision {
+                TrunkDecision::Loop { gateway_extension } => {
+                    tracing::warn!(
+                        "拒绝中继环路：主叫 {} 命中的路由网关分机就是自己（被叫 {}）",
+                        caller_ext,
+                        callee_ext
+                    );
+                    return parser::build_response(request_text, 480, "Temporarily Unavailable");
+                }
+                TrunkDecision::Forward {
+                    gateway_extension,
+                    sim_slot,
+                } => {
+                    if !self.registrar.is_registered(&gateway_extension) {
+                        tracing::warn!(
+                            "中继路由命中网关分机 {}，但该网关未注册，返回 480（被叫 {}）",
+                            gateway_extension,
+                            callee_ext
+                        );
+                        return parser::build_response(request_text, 480, "Temporarily Unavailable");
+                    }
+                    tracing::info!(
+                        "中继路由: 被叫 {} -> 网关分机 {}（sim_slot={:?}）",
+                        callee_ext,
+                        gateway_extension,
+                        sim_slot
+                    );
+                    trunk_headers = Some(trunk::trunk_headers(&callee_ext, sim_slot));
+                    gateway_extension
+                }
+            }
+        } else {
+            tracing::warn!(
+                "被叫 {} 未注册且未命中中继路由，返回 404: request_uri={:?}, to={:?}, online_count={}",
                 callee_ext,
                 parser::extract_request_uri(request_text),
                 parser::extract_uri_from_header(request_text, "To"),
                 self.registrar.online_count()
             );
             return parser::build_response(request_text, 404, "Not Found");
-        }
+        };
 
-        // 获取被叫的发送出口（TLS 持久连接或 UDP 数据报）
-        let callee_sink = match self.get_outbound(&callee_ext) {
+        // 获取目标（分机或中继网关分机）的发送出口（TLS 持久连接或 UDP 数据报）
+        let callee_sink = match self.get_outbound(&target_ext) {
             Some(s) => s,
             None => {
-                tracing::warn!("被叫 {} 无可用连接", callee_ext);
+                tracing::warn!("目标 {} 无可用连接", target_ext);
                 return parser::build_response(request_text, 480, "Temporarily Unavailable");
             }
         };
@@ -389,27 +450,39 @@ impl Router {
             &callee_cryptos,
         );
 
-        let target_uri = registered_contact_uri(&callee_ext, &self.domain, &self.registrar);
+        let target_uri = registered_contact_uri(&target_ext, &self.domain, &self.registrar);
         tracing::debug!(
-            "转发 INVITE 到被叫 {} 的注册 Contact: {}",
-            callee_ext,
+            "转发 INVITE 到 {} 的注册 Contact: {}",
+            target_ext,
             target_uri
         );
 
         let rebuilt = rebuild_request_with_sdp(request_text, &new_sdp, &self.domain);
-        let callee_invite = build_outbound_request_bytes(
-            &rebuilt,
-            &target_uri,
-            &self.domain,
-            &server_contact_uri(&caller_ext, &self.domain, callee_sink.transport()),
-            callee_sink.transport(),
-        );
+        let callee_contact = server_contact_uri(&caller_ext, &self.domain, callee_sink.transport());
+        let callee_invite = match &trunk_headers {
+            Some(extra_headers) => build_outbound_request_bytes_with_trunk_headers(
+                &rebuilt,
+                &target_uri,
+                &self.domain,
+                &callee_contact,
+                callee_sink.transport(),
+                extra_headers,
+            ),
+            None => build_outbound_request_bytes(
+                &rebuilt,
+                &target_uri,
+                &self.domain,
+                &callee_contact,
+                callee_sink.transport(),
+            ),
+        };
 
         // 存储呼叫信息
         let call_info = CallInfo {
             call_id: call_id.clone(),
             caller_ext: caller_ext.clone(),
-            callee_ext: callee_ext.clone(),
+            // 存实际目标（中继路径为网关分机号），供后续 ACK/BYE/CANCEL 与响应查找
+            callee_ext: target_ext.clone(),
             caller_tag,
             callee_tag: None,
             caller_remote_contact: parser::extract_contact_uri(request_text),
@@ -438,12 +511,12 @@ impl Router {
 
         // 转发 INVITE 到被叫
         if let Err(e) = callee_sink.send(callee_invite).await {
-            tracing::error!("无法转发 INVITE 到被叫 {}: {}", callee_ext, e);
+            tracing::error!("无法转发 INVITE 到目标 {}: {}", target_ext, e);
             self.cleanup_call(&call_id);
             return parser::build_response(request_text, 500, "Internal Server Error");
         }
 
-        tracing::info!("INVITE 已转发到被叫 {}", callee_ext);
+        tracing::info!("INVITE 已转发到目标 {}", target_ext);
 
         // 返回 100 Trying 给主叫
         parser::build_response(request_text, 100, "Trying")
@@ -1118,6 +1191,28 @@ fn build_outbound_request_bytes(
     }
 }
 
+fn build_outbound_request_bytes_with_trunk_headers(
+    request: &[u8],
+    target_uri: &str,
+    domain: &str,
+    contact_uri: &str,
+    transport: Transport,
+    extra_headers: &[(&str, String)],
+) -> Vec<u8> {
+    match std::str::from_utf8(request) {
+        Ok(text) => build_outbound_request_with_trunk_headers(
+            text,
+            target_uri,
+            domain,
+            contact_uri,
+            transport,
+            extra_headers,
+        )
+        .into_bytes(),
+        Err(_) => request.to_vec(),
+    }
+}
+
 pub(crate) fn build_outbound_request(
     request: &str,
     target_uri: &str,
@@ -1141,6 +1236,51 @@ pub(crate) fn build_outbound_request_with_from(
     contact_uri: &str,
     authenticated_from: &str,
     transport: Transport,
+) -> String {
+    build_outbound_request_inner(
+        request,
+        target_uri,
+        domain,
+        contact_uri,
+        authenticated_from,
+        transport,
+        None,
+    )
+}
+
+/// 中继路径的初始 INVITE 重建：剥离客户端自带的 X-VSA-Dial / X-VSA-SIMSLOT
+/// 后追加服务端生成的头。
+///
+/// 仅用于中继路径；分机路径继续使用 [`build_outbound_request`] /
+/// [`build_outbound_request_with_from`]，保持 X-VSA-* 头原样透传
+/// （Android 网关蜂窝来电转 SIP 时会带 X-VSA-SIMSLOT 告知分机来电卡槽）。
+pub(crate) fn build_outbound_request_with_trunk_headers(
+    request: &str,
+    target_uri: &str,
+    domain: &str,
+    contact_uri: &str,
+    transport: Transport,
+    extra_headers: &[(&str, String)],
+) -> String {
+    build_outbound_request_inner(
+        request,
+        target_uri,
+        domain,
+        contact_uri,
+        "",
+        transport,
+        Some(extra_headers),
+    )
+}
+
+fn build_outbound_request_inner(
+    request: &str,
+    target_uri: &str,
+    domain: &str,
+    contact_uri: &str,
+    authenticated_from: &str,
+    transport: Transport,
+    trunk_headers: Option<&[(&str, String)]>,
 ) -> String {
     let mut lines = request.lines();
     let Some(first_line) = lines.next() else {
@@ -1169,6 +1309,11 @@ pub(crate) fn build_outbound_request_with_from(
         }
 
         let lower = trimmed.to_lowercase();
+        if trunk_headers.is_some()
+            && (lower.starts_with("x-vsa-dial:") || lower.starts_with("x-vsa-simslot:"))
+        {
+            continue;
+        }
         if lower.starts_with("via:") || lower.starts_with("v:") {
             continue;
         }
@@ -1209,6 +1354,12 @@ pub(crate) fn build_outbound_request_with_from(
 
     if !contact_uri.is_empty() && !saw_contact {
         rewritten.push(format!("Contact: <{}>", contact_uri));
+    }
+
+    if let Some(headers) = trunk_headers {
+        for (name, value) in headers {
+            rewritten.push(format!("{}: {}", name, value));
+        }
     }
 
     let body = parser::extract_body(request).unwrap_or_default();
@@ -1999,6 +2150,19 @@ mod tests {
         tokio::sync::mpsc::Sender<Vec<u8>>,
         tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) {
+        test_router_with_routes(vec![])
+    }
+
+    /// 构造带中继路由表的测试 Router
+    fn test_router_with_routes(
+        routes: Vec<TrunkRoute>,
+    ) -> (
+        Router,
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
         let registrar = Arc::new(RegistrarService::new(
             "example.com".to_string(),
             "secret".to_string(),
@@ -2021,10 +2185,65 @@ mod tests {
             1000,
             1999,
             None,
+            routes,
         );
         let (caller_tx, caller_rx) = tokio::sync::mpsc::channel(8);
         let (callee_tx, callee_rx) = tokio::sync::mpsc::channel(8);
         (router, caller_tx, caller_rx, callee_tx, callee_rx)
+    }
+
+    fn trunk_route(gateway: &str, prefixes: &[&str], sim_slot: Option<u32>) -> TrunkRoute {
+        TrunkRoute {
+            gateway_extension: gateway.to_string(),
+            sim_slot,
+            route_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 模拟分机以 TLS 注册并绑定内存发送出口
+    fn register_tls_extension(router: &Router, ext: &str, contact: &str, sink: ConnectionSink) {
+        router
+            .registrar
+            .register(crate::sip::registrar::Registration {
+                extension: ext.to_string(),
+                contact: contact.to_string(),
+                expires_at: u64::MAX,
+                transport_addr: "127.0.0.1:5061".parse().unwrap(),
+                transport: Transport::Tls,
+            });
+        router.register_writer(ext, sink);
+    }
+
+    /// 构造带 SDP（含 SRTP crypto）的初始 INVITE
+    fn build_invite_with_sdp(
+        call_id: &str,
+        request_uri: &str,
+        from_ext: &str,
+        extra_headers: &str,
+    ) -> String {
+        let body = concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 127.0.0.1\r\n",
+            "s=-\r\n",
+            "c=IN IP4 127.0.0.1\r\n",
+            "t=0 0\r\n",
+            "m=audio 40000 RTP/SAVP 0 101\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+            "a=rtpmap:101 telephone-event/8000\r\n",
+            "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n",
+        );
+        format!(
+            "INVITE sip:{request_uri}@example.com SIP/2.0\r\n\
+Via: SIP/2.0/TLS client.example.com;branch=z9hG4bK-{call_id}\r\n\
+From: <sip:{from_ext}@example.com>;tag=tag-{from_ext}\r\n\
+To: <sip:{request_uri}@example.com>\r\n\
+Call-ID: {call_id}\r\n\
+CSeq: 1 INVITE\r\n\
+{extra_headers}\
+Content-Type: application/sdp\r\n\
+Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     /// 直接向 active_calls 写入一个已建立（Established）的呼叫
@@ -2328,5 +2547,462 @@ mod tests {
             .expect("应收到转发的 BYE")
             .expect("通道应正常");
         assert!(String::from_utf8_lossy(&forwarded).contains("BYE"));
+    }
+
+    // ------------------------------------------------------------------
+    // 中继路由集成测试
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn invite_to_registered_extension_unchanged_even_with_trunk_configured() {
+        // 已注册分机互拨：即使配置了中继路由，也走原分机路径，不出现任何 X-VSA-* 头
+        let (router, caller_tx, _caller_rx, callee_tx, mut callee_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["1"], Some(1))]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1002",
+            "sip:1002@client.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+        );
+
+        let invite = build_invite_with_sdp("cid-ext-1", "1002", "1001", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(100)
+        );
+
+        let forwarded = callee_rx.try_recv().expect("被叫应收到 INVITE");
+        let text = String::from_utf8(forwarded).unwrap();
+        assert!(
+            text.starts_with("INVITE sip:1002@client.invalid;transport=tls SIP/2.0"),
+            "Request-URI 应指向被叫注册 Contact，实际: {}",
+            text.lines().next().unwrap_or("")
+        );
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("x-vsa-dial:") && !lower.contains("x-vsa-simslot:"),
+            "分机路径不应出现 X-VSA-* 头: {}",
+            text
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_to_unregistered_in_range_returns_404_even_with_catch_all_trunk() {
+        // 号段内未注册 → 404，即使配置了兜底中继路由也不会误拨到蜂窝
+        let (router, caller_tx, _caller_rx, _gateway_tx, mut gateway_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &[], None)]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+        );
+
+        let invite = build_invite_with_sdp("cid-inrange-1", "1500", "1001", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(404)
+        );
+        assert!(
+            gateway_rx.try_recv().is_err(),
+            "号段内未注册号码不应转发到网关"
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_out_of_range_matches_route_forwarded_to_gateway() {
+        // 号段外命中前缀 → 转发给网关分机，Request-URI 为网关 Contact，带 X-VSA-Dial
+        let (router, caller_tx, _caller_rx, gateway_tx, mut gateway_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["0", "1", "+"], None)]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(gateway_tx),
+        );
+
+        let invite = build_invite_with_sdp("cid-trunk-1", "13800138000", "1001", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(100)
+        );
+
+        let forwarded = gateway_rx.try_recv().expect("网关应收到 INVITE");
+        let text = String::from_utf8(forwarded).unwrap();
+        assert!(
+            text.starts_with("INVITE sip:1602@gateway.invalid;transport=tls SIP/2.0"),
+            "Request-URI 应指向网关注册 Contact，实际: {}",
+            text.lines().next().unwrap_or("")
+        );
+        assert!(
+            text.contains("X-VSA-Dial: 13800138000\r\n"),
+            "应注入 X-VSA-Dial，实际:\n{}",
+            text
+        );
+        assert!(
+            !text.to_lowercase().contains("x-vsa-simslot:"),
+            "未配置 sim_slot 时不应发送 X-VSA-SIMSLOT"
+        );
+        assert!(
+            text.contains("To: <sip:13800138000@example.com>"),
+            "To 头应保持原被叫号码不变"
+        );
+
+        // CallInfo.callee_ext 存实际目标（网关分机号）
+        let calls = router.active_calls.read().unwrap();
+        let call = calls.get("cid-trunk-1").expect("呼叫应已建立记录");
+        assert_eq!(call.callee_ext, "1602");
+    }
+
+    #[tokio::test]
+    async fn invite_trunk_sim_slot_zero_and_plus_number_passthrough() {
+        let (router, caller_tx, _caller_rx, gateway_tx, mut gateway_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["+"], Some(0))]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(gateway_tx),
+        );
+
+        let invite = build_invite_with_sdp("cid-trunk-2", "+8613800138000", "1001", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(100)
+        );
+
+        let text = String::from_utf8(gateway_rx.try_recv().unwrap()).unwrap();
+        assert!(
+            text.contains("X-VSA-Dial: +8613800138000\r\n"),
+            "含 + 的号码应原样透传，实际:\n{}",
+            text
+        );
+        assert!(
+            text.contains("X-VSA-SIMSLOT: 0\r\n"),
+            "sim_slot=0 应显式发送，实际:\n{}",
+            text
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_out_of_range_unmatched_prefix_returns_404() {
+        let (router, caller_tx, _caller_rx, gateway_tx, mut gateway_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["0"], None)]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(gateway_tx),
+        );
+
+        let invite = build_invite_with_sdp("cid-nomatch-1", "13800138000", "1001", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(404)
+        );
+        assert!(gateway_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn invite_trunk_gateway_not_registered_returns_480() {
+        // 命中路由但网关分机未注册 → 480
+        let (router, caller_tx, _caller_rx, _gateway_tx, mut gateway_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["1"], None)]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+
+        let invite = build_invite_with_sdp("cid-gwoff-1", "13800138000", "1001", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(480)
+        );
+        assert!(gateway_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn invite_trunk_gateway_registered_without_sink_returns_480() {
+        // 网关分机已注册但没有可用连接 → 480
+        let (router, caller_tx, _caller_rx, _gateway_tx, _gateway_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["1"], None)]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+        // 只注册，不绑定 connection writer
+        router
+            .registrar
+            .register(crate::sip::registrar::Registration {
+                extension: "1602".to_string(),
+                contact: "sip:1602@gateway.invalid;transport=tls".to_string(),
+                expires_at: u64::MAX,
+                transport_addr: "127.0.0.1:5061".parse().unwrap(),
+                transport: Transport::Tls,
+            });
+
+        let invite = build_invite_with_sdp("cid-gwnosink-1", "13800138000", "1001", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(480)
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_trunk_strips_client_supplied_vsa_headers() {
+        // 主叫伪造的 X-VSA-Dial / X-VSA-SIMSLOT 应被剥离并替换为服务端值
+        let (router, caller_tx, _caller_rx, gateway_tx, mut gateway_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["1"], None)]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(gateway_tx),
+        );
+
+        let extra = "X-VSA-Dial: 999\r\nX-VSA-SIMSLOT: 1\r\nx-vsa-dial: 888\r\n";
+        let invite = build_invite_with_sdp("cid-spoof-hdr", "13800138000", "1001", extra);
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(100)
+        );
+
+        let text = String::from_utf8(gateway_rx.try_recv().unwrap()).unwrap();
+        let lower = text.to_lowercase();
+        assert_eq!(
+            lower.matches("x-vsa-dial:").count(),
+            1,
+            "应只保留服务端注入的一个 X-VSA-Dial，实际:\n{}",
+            text
+        );
+        assert!(
+            text.contains("X-VSA-Dial: 13800138000\r\n"),
+            "应使用服务端计算的 X-VSA-Dial，实际:\n{}",
+            text
+        );
+        assert!(!text.contains("999") && !text.contains("888"));
+        assert!(
+            !lower.contains("x-vsa-simslot:"),
+            "伪造的 X-VSA-SIMSLOT 应被剥离，实际:\n{}",
+            text
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_trunk_loop_when_gateway_calls_out_returns_480() {
+        // 网关分机自己发起的呼叫命中转发给自己的路由 → 480（防环路）
+        let (router, gateway_tx, _gateway_rx, _callee_tx, _callee_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["1"], None)]);
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(gateway_tx),
+        );
+
+        let invite = build_invite_with_sdp("cid-loop-1", "13800138000", "1602", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1602"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(480)
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_extension_path_preserves_x_vsa_simslot_from_gateway() {
+        // 蜂窝来电转 SIP：网关 → 分机 的 INVITE 带 X-VSA-SIMSLOT，
+        // 分机路径必须原样透传（不能因中继功能被剥离）
+        let (router, gateway_tx, _gateway_rx, callee_tx, mut callee_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["1"], None)]);
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(gateway_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(callee_tx),
+        );
+
+        let invite = build_invite_with_sdp("cid-inbound-sim", "1001", "1602", "X-VSA-SIMSLOT: 1\r\n");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1602"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(100)
+        );
+
+        let text = String::from_utf8(callee_rx.try_recv().unwrap()).unwrap();
+        assert!(
+            text.contains("X-VSA-SIMSLOT: 1\r\n"),
+            "分机路径应保留网关带来的 X-VSA-SIMSLOT，实际:\n{}",
+            text
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_trunk_leading_zero_number_not_treated_as_extension() {
+        // 01000 不能被当成号段内 1000：应作为号段外号码匹配前缀 "0" 走中继
+        let (router, caller_tx, _caller_rx, gateway_tx, mut gateway_rx) =
+            test_router_with_routes(vec![trunk_route("1602", &["0"], None)]);
+        register_tls_extension(
+            &router,
+            "1001",
+            "sip:1001@client.invalid;transport=tls",
+            ConnectionSink::Stream(caller_tx),
+        );
+        register_tls_extension(
+            &router,
+            "1602",
+            "sip:1602@gateway.invalid;transport=tls",
+            ConnectionSink::Stream(gateway_tx),
+        );
+
+        let invite = build_invite_with_sdp("cid-leadingzero-1", "01000", "1001", "");
+        let resp = router
+            .handle_invite(
+                &invite,
+                ConnectionSink::Stream(tokio::sync::mpsc::channel(8).0),
+                "127.0.0.1:5061".parse().unwrap(),
+                Some("1001"),
+            )
+            .await;
+        assert_eq!(
+            parser::extract_status_code(&String::from_utf8(resp).unwrap()),
+            Some(100)
+        );
+
+        let text = String::from_utf8(gateway_rx.try_recv().unwrap()).unwrap();
+        assert!(
+            text.contains("X-VSA-Dial: 01000\r\n"),
+            "前导零号码应走中继并原样透传，实际:\n{}",
+            text
+        );
     }
 }

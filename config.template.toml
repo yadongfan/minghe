@@ -119,3 +119,36 @@ max_blocked_ips = 50000
 # 1001 = "velox@2026"
 # 1002 = "alice@2026"
 # 1003 = "bob@2026"
+
+# ============================================================
+# 中继路由（可选，Android 语音网关）
+# ============================================================
+# 不写 [trunk] 段或没有有效路由 = 关闭中继路由，保持纯分机 PBX 行为。
+# 配置后，号段外号码可通过已注册的 Android 语音网关（如 android-voice-sip-agent）
+# 拨到蜂窝网络：
+#   - 被叫是已注册分机（含网关分机本身）→ 原分机路由，行为不变；
+#   - 被叫在分机号段内但未注册 → 仍返回 404，不会误拨到蜂窝；
+#   - 被叫在分机号段外且命中 route_prefixes → 把 INVITE 转发给 gateway_extension
+#     的注册 Contact，并注入 X-VSA-Dial: <被叫号码>；配置 sim_slot 时再注入
+#     X-VSA-SIMSLOT: <卡槽号>，由网关 App 按头拨蜂窝。
+# 匹配规则：最长前缀优先；route_prefixes 为空数组表示兜底（所有号段外号码都走中继）；
+# 号段外未命中任何前缀 → 404；命中但网关未注册/无可用连接或形成环路 → 480。
+# 注意：gateway_extension 必须是分机号段内、可正常注册的数字分机（如 1602），
+# 网关 App 的 SIP 用户名必须与 gateway_extension 相同。
+#
+# 写法一：多路由数组（推荐）
+# [[trunk.route]]
+# gateway_extension = "1602"
+# route_prefixes = ["0", "1", "+"]
+# # sim_slot = 0                  # 可选：Android 逻辑卡槽号（0 起始）；不填用网关默认 SIM
+#
+# [[trunk.route]]
+# gateway_extension = "1603"
+# route_prefixes = ["13", "15", "18"]
+# sim_slot = 1
+#
+# 写法二：单路由简写（与 [[trunk.route]] 数组不能同时使用）
+# [trunk]
+# gateway_extension = "1602"
+# route_prefixes = ["0", "1", "+"]
+# # sim_slot = 0

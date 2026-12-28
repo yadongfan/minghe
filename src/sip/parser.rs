@@ -66,9 +66,10 @@ pub fn extract_extension(uri_str: &str) -> Option<String> {
             None
         }
     } else {
-        // 没有 @ 的情况，可能是纯数字分机
+        // 没有 @ 的情况，可能是纯数字分机或带前导 + 的国际号码（如 tel:+8613800138000）
         let user = without_scheme.split(';').next().unwrap_or("");
-        if !user.is_empty() && user.chars().all(|c| c.is_ascii_digit()) {
+        let digits = user.strip_prefix('+').unwrap_or(user);
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
             Some(user.to_string())
         } else {
             None
@@ -881,6 +882,16 @@ mod tests {
     #[test]
     fn test_extract_extension_tel_uri() {
         assert_eq!(extract_extension("tel:1002"), Some("1002".to_string()));
+        assert_eq!(
+            extract_extension("tel:+8613800138000"),
+            Some("+8613800138000".to_string())
+        );
+        assert_eq!(
+            extract_extension("sip:+8613800138000@example.com"),
+            Some("+8613800138000".to_string())
+        );
+        // 单独的 "+" 不是有效号码
+        assert_eq!(extract_extension("tel:+"), None);
     }
 
     #[test]

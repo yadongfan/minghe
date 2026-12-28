@@ -1,4 +1,4 @@
-﻿//! SIP TLS 服务器模块
+//! SIP TLS 服务器模块
 //!
 //! 核心服务器循环：TLS 监听 → 消息帧分界 → 解析分发 → 响应回写。
 //! 每个连接维护独立的读写任务，通过 mpsc 通道解耦。
@@ -133,6 +133,9 @@ pub async fn run(
     udp_socket: Option<Arc<UdpSocket>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let media_addr = config.get_media_addr();
+    let trunk_routes = config
+        .trunk
+        .effective_routes(config.extensions.range_start, config.extensions.range_end)?;
     let router = Arc::new(Router::new(
         Arc::clone(&registrar),
         Arc::clone(&media_manager),
@@ -141,6 +144,7 @@ pub async fn run(
         config.extensions.range_start,
         config.extensions.range_end,
         udp_socket.clone(),
+        trunk_routes,
     ));
 
     let transaction_mgr = Arc::new(TransactionManager::new());

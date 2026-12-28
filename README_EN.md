@@ -108,6 +108,46 @@ Set individual passwords in `[passwords]`. Extensions not listed use `default_pa
 1002 = "alice@2026"
 ```
 
+### Trunk Routing (Optional, Android Voice Gateway)
+
+When `[trunk]` is absent, the server keeps the pure extension PBX behavior. When configured, numbers outside the extension range can be dialed out through a registered Android voice gateway (e.g. `android-voice-sip-agent`):
+
+```toml
+[[trunk.route]]
+gateway_extension = "1602"            # Must be inside the extension range and registered by the gateway app
+route_prefixes = ["0", "1", "+"]      # Empty array = catch-all for all numbers outside the extension range
+# sim_slot = 0                        # Optional: Android logical SIM slot (0-based); omit for gateway default SIM
+
+[[trunk.route]]
+gateway_extension = "1603"
+route_prefixes = ["13", "15", "18"]
+sim_slot = 1
+```
+
+The single-route shorthand is also supported (cannot be combined with `[[trunk.route]]`):
+
+```toml
+[trunk]
+gateway_extension = "1602"
+route_prefixes = ["0", "1", "+"]
+```
+
+Routing rules:
+
+- A callee that is a registered extension (including a gateway extension itself) → normal extension routing, unchanged;
+- A callee inside the extension range but not registered → `404`, never routed to cellular;
+- A callee outside the extension range matching a route prefix (longest prefix wins; empty array is the catch-all) → the INVITE is forwarded to the registered Contact of that route's `gateway_extension`, with `X-VSA-Dial: <callee>` injected as-is (including `+`); `X-VSA-SIMSLOT: <slot>` is added only when `sim_slot` is configured;
+- A callee outside the extension range matching no prefix → `404`;
+- A route matched but the gateway is unregistered/has no usable connection, or the caller is that gateway extension itself (loop protection) → `480`;
+- `X-VSA-*` headers are injected only on the initial INVITE; the extension path keeps passing headers through unchanged (so `X-VSA-SIMSLOT` from the gateway for cellular-inbound calls is preserved);
+- Invalid configuration (gateway extension outside the extension range, invalid or duplicate prefix, `sim_slot` beyond `i32` range) fails at startup.
+
+Gateway app notes:
+
+- Set the app's SIP username to `gateway_extension` (e.g. `1602`), with the same password as Minghe and the usual transport/SRTP settings;
+- Leave the app's "allowed dial prefixes" empty, or make sure it covers the prefixes allowed by `route_prefixes`;
+- Dialing the gateway extension itself returns `404` from the app (the gateway is not a phone); test trunk routing with a number outside the extension range.
+
 ### TLS Certificates
 
 | Mode | Config | Description |
