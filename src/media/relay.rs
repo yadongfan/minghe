@@ -235,20 +235,33 @@ pub async fn run_relay(
     let mut task1 = tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         let mut logged_first_forward = false;
+        let mut caller_addr_locked = false;
         loop {
             match cs1.recv_from(&mut buf).await {
                 Ok((n, addr)) => {
                     if n == 0 {
                         continue;
                     }
-                    // 锁定主叫方地址：仅首次学习，之后拒绝来源变更。
-                    // 防止攻击者向中继端口注入伪造源地址的包来重定向/劫持媒体流。
-                    {
+                    // 锁定主叫方地址：以首个实际收到的 RTP 源地址为准，之后拒绝来源变更。
+                    // SDP 地址可能因 NAT 不可达，因此即使 SDP 已给出地址也要用实际源地址修正一次。
+                    if !caller_addr_locked {
                         let mut remote = cr1.lock().await;
-                        if remote.is_none() {
-                            *remote = Some(addr);
-                            tracing::info!("[{}] 锁定主叫方媒体地址: {}", cid1, addr);
+                        match *remote {
+                            Some(prev) if prev != addr => {
+                                tracing::info!(
+                                    "[{}] 主叫方媒体地址由 SDP {} 修正为实际源地址 {}",
+                                    cid1,
+                                    prev,
+                                    addr
+                                );
+                            }
+                            None => {
+                                tracing::info!("[{}] 锁定主叫方媒体地址: {}", cid1, addr);
+                            }
+                            _ => {}
                         }
+                        *remote = Some(addr);
+                        caller_addr_locked = true;
                     }
                     // SRTP 模式：解密 → 重加密
                     let callee_addr = {
@@ -316,20 +329,33 @@ pub async fn run_relay(
     let mut task2 = tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         let mut logged_first_forward = false;
+        let mut callee_addr_locked = false;
         loop {
             match cs3.recv_from(&mut buf).await {
                 Ok((n, addr)) => {
                     if n == 0 {
                         continue;
                     }
-                    // 锁定被叫方地址：仅首次学习，之后拒绝来源变更。
-                    // 防止攻击者向中继端口注入伪造源地址的包来重定向/劫持媒体流。
-                    {
+                    // 锁定被叫方地址：以首个实际收到的 RTP 源地址为准，之后拒绝来源变更。
+                    // SDP 地址可能因 NAT 不可达，因此即使 SDP 已给出地址也要用实际源地址修正一次。
+                    if !callee_addr_locked {
                         let mut remote = cr3.lock().await;
-                        if remote.is_none() {
-                            *remote = Some(addr);
-                            tracing::info!("[{}] 锁定被叫方媒体地址: {}", cid2, addr);
+                        match *remote {
+                            Some(prev) if prev != addr => {
+                                tracing::info!(
+                                    "[{}] 被叫方媒体地址由 SDP {} 修正为实际源地址 {}",
+                                    cid2,
+                                    prev,
+                                    addr
+                                );
+                            }
+                            None => {
+                                tracing::info!("[{}] 锁定被叫方媒体地址: {}", cid2, addr);
+                            }
+                            _ => {}
                         }
+                        *remote = Some(addr);
+                        callee_addr_locked = true;
                     }
                     // SRTP 模式：解密 → 重加密
                     let caller_addr = {
