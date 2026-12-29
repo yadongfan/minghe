@@ -271,6 +271,7 @@ impl Router {
             range_start,
             range_end,
             udp_socket.clone(),
+            trunk_routes.clone(),
         );
         Self {
             active_calls: RwLock::new(HashMap::new()),
@@ -2556,6 +2557,28 @@ pub(crate) fn build_outbound_request_with_trunk_headers(
         domain,
         contact_uri,
         "",
+        transport,
+        Some(extra_headers),
+    )
+}
+
+/// MESSAGE 中继路径：既把 From 重写为认证主叫，又剥离客户端自带的
+/// X-VSA-Dial / X-VSA-SIMSLOT 并追加服务端生成的中继头（被叫号码 + 可选 SIM 槽）。
+pub(crate) fn build_outbound_request_with_from_and_trunk_headers(
+    request: &str,
+    target_uri: &str,
+    domain: &str,
+    contact_uri: &str,
+    authenticated_from: &str,
+    transport: Transport,
+    extra_headers: &[(&str, String)],
+) -> String {
+    build_outbound_request_inner(
+        request,
+        target_uri,
+        domain,
+        contact_uri,
+        authenticated_from,
         transport,
         Some(extra_headers),
     )

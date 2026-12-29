@@ -108,9 +108,9 @@ Set individual passwords in `[passwords]`. Extensions not listed use `default_pa
 1002 = "alice@2026"
 ```
 
-### Trunk Routing (Optional, Android Voice Gateway)
+### Trunk Routing (Optional, Android Voice/SMS Gateway)
 
-When `[trunk]` is absent, the server keeps the pure extension PBX behavior. When configured, numbers outside the extension range can be dialed out through a registered Android voice gateway (e.g. `android-voice-sip-agent`):
+When `[trunk]` is absent, the server keeps the pure extension PBX behavior. When configured, numbers outside the extension range can be dialed out through a registered Android voice gateway (e.g. `android-voice-sip-agent`); INVITE calls and SIP MESSAGE SMS share the same routing table:
 
 ```toml
 [[trunk.route]]
@@ -136,10 +136,10 @@ Routing rules:
 
 - A callee that is a registered extension (including a gateway extension itself) → normal extension routing, unchanged;
 - A callee inside the extension range but not registered → `404`, never routed to cellular;
-- A callee outside the extension range matching a route prefix (longest prefix wins; empty array is the catch-all) → the INVITE is forwarded to the registered Contact of that route's `gateway_extension`, with `X-VSA-Dial: <callee>` injected as-is (including `+`); `X-VSA-SIMSLOT: <slot>` is added only when `sim_slot` is configured;
+- A callee outside the extension range matching a route prefix (longest prefix wins; empty array is the catch-all) → the INVITE or MESSAGE is forwarded to the registered Contact of that route's `gateway_extension`, with `X-VSA-Dial: <callee>` injected as-is (including `+`); `X-VSA-SIMSLOT: <slot>` is added only when `sim_slot` is configured;
 - A callee outside the extension range matching no prefix → `404`;
-- A route matched but the gateway is unregistered/has no usable connection, or the caller is that gateway extension itself (loop protection) → `480`;
-- `X-VSA-*` headers are injected only on the initial INVITE; the extension path keeps passing headers through unchanged (so `X-VSA-SIMSLOT` from the gateway for cellular-inbound calls is preserved);
+- A route matched but the gateway is unregistered/has no usable connection, or the caller is that gateway extension itself (loop protection) → `480` for INVITE; MESSAGE is stored for the gateway extension while offline and delivered with `X-VSA-Dial`/`X-VSA-SIMSLOT` re-injected on registration;
+- `X-VSA-Dial`/`X-VSA-SIMSLOT` are injected only on the trunk path (and any client-supplied copies are stripped); the extension path keeps passing headers through unchanged (so `X-VSA-SIMSLOT` from the gateway for cellular-inbound calls is preserved);
 - Invalid configuration (gateway extension outside the extension range, invalid or duplicate prefix, `sim_slot` beyond `i32` range) fails at startup.
 
 Gateway app notes:

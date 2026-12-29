@@ -1,4 +1,4 @@
-﻿//!
+//!
 //! 处理 MESSAGE 请求（分机间即时消息）：
 //! 在线转发、离线暂存、注册上线后自动补投。
 //!
@@ -13,10 +13,12 @@ use tokio::net::UdpSocket;
 use super::parser;
 use super::registrar::RegistrarService;
 use super::router::{
-    build_outbound_request_with_from, extract_called_extension, registered_contact_uri,
-    server_contact_uri,
+    build_outbound_request_with_from, build_outbound_request_with_from_and_trunk_headers,
+    extract_called_extension, registered_contact_uri, server_contact_uri,
 };
 use super::transport::{ConnectionSink, Transport};
+use super::trunk::{self, TrunkDecision};
+use crate::config::TrunkRoute;
 
 #[cfg(test)]
 use tokio::sync::mpsc;
@@ -50,6 +52,10 @@ pub struct OfflineMessage {
     pub original_request: String,
     /// 接收时间（Unix 时间戳，秒）
     pub received_at: u64,
+    /// 经中继路由时的原始被叫号码（补投时写入 X-VSA-Dial）；分机间消息为 None。
+    pub dial_number: Option<String>,
+    /// 经中继路由时的可选 SIM 卡槽（补投时写入 X-VSA-SIMSLOT）。
+    pub sim_slot: Option<u32>,
 }
 
 /// 发送方离线暂存的固定窗口计数（用于速率限制）
@@ -117,6 +123,8 @@ pub struct MessageService {
     offline_messages: RwLock<HashMap<String, VecDeque<OfflineMessage>>>,
     /// 发送方离线暂存速率状态（固定窗口计数）：分机号 -> 窗口计数
     sender_rates: RwLock<HashMap<String, SenderRateWindow>>,
+    /// 中继路由表（与 INVITE 共用；号段外被叫命中后转给网关分机并注入 X-VSA-Dial）
+    trunk_routes: Vec<TrunkRoute>,
 }
 
 impl MessageService {
@@ -128,6 +136,7 @@ impl MessageService {
         range_start: u32,
         range_end: u32,
         udp_socket: Option<Arc<UdpSocket>>,
+        trunk_routes: Vec<TrunkRoute>,
     ) -> Self {
         Self {
             registrar,
@@ -138,6 +147,7 @@ impl MessageService {
             range_end,
             offline_messages: RwLock::new(HashMap::new()),
             sender_rates: RwLock::new(HashMap::new()),
+            trunk_routes,
         }
     }
 
@@ -205,10 +215,38 @@ impl MessageService {
             tracing::warn!("拒绝无效 MESSAGE 目标: callee={:?}", callee_ext);
             return parser::build_response(request_text, 400, "Bad Request");
         }
-        if !self.is_valid_extension(&callee_ext) {
-            tracing::warn!("拒绝向不存在的分机 {} 发送 MESSAGE", callee_ext);
-            return parser::build_response(request_text, 404, "Not Found");
-        }
+        // 号段内：分机间 MESSAGE；号段外：复用 INVITE 的中继路由（命中则转给网关分机，
+        // 由网关把原始被叫号码放进 X-VSA-Dial 后经蜂窝发送）。未命中保持 404。
+        let (target_ext, dial_number, sim_slot) = if self.is_valid_extension(&callee_ext) {
+            (callee_ext.clone(), None, None)
+        } else {
+            match trunk::decide(&callee_ext, from_ext, &self.trunk_routes) {
+                Some(TrunkDecision::Forward {
+                    gateway_extension,
+                    sim_slot,
+                }) => {
+                    tracing::info!(
+                        "MESSAGE 中继路由: 被叫 {} -> 网关分机 {}（sim_slot={:?}）",
+                        callee_ext,
+                        gateway_extension,
+                        sim_slot
+                    );
+                    (gateway_extension, Some(callee_ext.clone()), sim_slot)
+                }
+                Some(TrunkDecision::Loop { gateway_extension }) => {
+                    tracing::warn!(
+                        "拒绝 MESSAGE 中继环路：主叫 {} 命中的路由网关分机就是自己（被叫 {}）",
+                        from_ext,
+                        gateway_extension
+                    );
+                    return parser::build_response(request_text, 480, "Temporarily Unavailable");
+                }
+                None => {
+                    tracing::warn!("拒绝向不存在的分机 {} 发送 MESSAGE", callee_ext);
+                    return parser::build_response(request_text, 404, "Not Found");
+                }
+            }
+        };
 
         // 消息体检查：非空且不超过大小上限
         let body = parser::extract_body(request_text).unwrap_or_default();
@@ -228,42 +266,63 @@ impl MessageService {
         }
 
         tracing::info!(
-            "收到 MESSAGE: {} -> {} ({} 字节)",
+            "收到 MESSAGE: {} -> {} (target={}, {} 字节)",
             from_ext,
             callee_ext,
+            target_ext,
             body.len()
         );
 
-        // 被叫在线：直接转发
-        if let Some(sink) = self.get_outbound(&callee_ext) {
-            let target_uri = registered_contact_uri(&callee_ext, &self.domain, &self.registrar);
+        // 目标（分机或中继网关分机）在线：直接转发
+        if let Some(sink) = self.get_outbound(&target_ext) {
+            let target_uri = registered_contact_uri(&target_ext, &self.domain, &self.registrar);
             // 重写 From 为认证主叫（防止伪造 From 冒名），Contact 指向本服务
             let transport = sink.transport();
-            let forwarded = build_outbound_request_with_from(
-                request_text,
-                &target_uri,
-                &self.domain,
-                &server_contact_uri(from_ext, &self.domain, transport),
-                &server_contact_uri(from_ext, &self.domain, transport),
-                transport,
-            );
+            let forwarded = if let Some(dial) = dial_number.as_deref() {
+                let extra = trunk::trunk_headers(dial, sim_slot);
+                build_outbound_request_with_from_and_trunk_headers(
+                    request_text,
+                    &target_uri,
+                    &self.domain,
+                    &server_contact_uri(from_ext, &self.domain, transport),
+                    &server_contact_uri(from_ext, &self.domain, transport),
+                    transport,
+                    &extra,
+                )
+            } else {
+                build_outbound_request_with_from(
+                    request_text,
+                    &target_uri,
+                    &self.domain,
+                    &server_contact_uri(from_ext, &self.domain, transport),
+                    &server_contact_uri(from_ext, &self.domain, transport),
+                    transport,
+                )
+            };
             match sink.send(forwarded.into_bytes()).await {
                 Ok(_) => {
-                    tracing::info!("MESSAGE 已投递给在线分机 {}", callee_ext);
+                    tracing::info!("MESSAGE 已投递给在线分机 {}", target_ext);
                     return parser::build_response(request_text, 200, "OK");
                 }
                 Err(e) => {
-                    tracing::error!("推送 MESSAGE 到 {} 失败: {}", callee_ext, e);
+                    tracing::error!("推送 MESSAGE 到 {} 失败: {}", target_ext, e);
                     // 推送失败视为离线，转入暂存
                 }
             }
         }
 
-        // 被叫离线：暂存，等待注册后补投。
+        // 目标离线：暂存，等待注册后补投。
         // 只要分机号在配置的 range_start/range_end 范围内即视为合法（离线消息本就是
-        // 发给未登录分机的，不要求其当前已注册）；内存防护由 TTL、发送方速率/配额、
+        // 发给未登录分机的，不要求其当前已注册）；中继路由命中时暂存到网关分机，
+        // 补投时重新注入 X-VSA-Dial / X-VSA-SIMSLOT。内存防护由 TTL、发送方速率/配额、
         // 请求总长与全局条数上限共同兜底。
-        match self.store_offline_message(&callee_ext, from_ext, request_text) {
+        match self.store_offline_message(
+            &target_ext,
+            from_ext,
+            request_text,
+            dial_number.as_deref(),
+            sim_slot,
+        ) {
             StoreOutcome::Stored => {
                 // 回 200 OK：服务端已接收并负责稍后补投（202 Accepted 会令部分客户端异常）
                 parser::build_response(request_text, 200, "OK")
@@ -283,6 +342,8 @@ impl MessageService {
         callee_ext: &str,
         from_ext: &str,
         request_text: &str,
+        dial_number: Option<&str>,
+        sim_slot: Option<u32>,
     ) -> StoreOutcome {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -375,6 +436,8 @@ impl MessageService {
             from_ext: from_ext.to_string(),
             original_request: request_text.to_string(),
             received_at: now,
+            dial_number: dial_number.map(str::to_string),
+            sim_slot,
         });
         tracing::info!(
             "分机 {} 离线，已暂存来自 {} 的 MESSAGE (队列 {} 条)",
@@ -438,15 +501,28 @@ impl MessageService {
                 msg.received_at
             );
             // 重写 From 为原始发送方（补投时主叫分机号同样不信任离线请求里的 From 头，
-            // 而以暂存时记录的身份为准）
-            let forwarded = build_outbound_request_with_from(
-                &msg.original_request,
-                &target_uri,
-                &self.domain,
-                &server_contact_uri(&msg.from_ext, &self.domain, transport),
-                &server_contact_uri(&msg.from_ext, &self.domain, transport),
-                transport,
-            );
+            // 而以暂存时记录的身份为准）；中继路由消息补投时重新注入 X-VSA-Dial。
+            let forwarded = if let Some(dial) = msg.dial_number.as_deref() {
+                let extra = trunk::trunk_headers(dial, msg.sim_slot);
+                build_outbound_request_with_from_and_trunk_headers(
+                    &msg.original_request,
+                    &target_uri,
+                    &self.domain,
+                    &server_contact_uri(&msg.from_ext, &self.domain, transport),
+                    &server_contact_uri(&msg.from_ext, &self.domain, transport),
+                    transport,
+                    &extra,
+                )
+            } else {
+                build_outbound_request_with_from(
+                    &msg.original_request,
+                    &target_uri,
+                    &self.domain,
+                    &server_contact_uri(&msg.from_ext, &self.domain, transport),
+                    &server_contact_uri(&msg.from_ext, &self.domain, transport),
+                    transport,
+                )
+            };
             match sink.send(forwarded.into_bytes()).await {
                 Ok(_) => delivered += 1,
                 Err(e) => {
@@ -483,6 +559,15 @@ mod tests {
         Arc<MessageService>,
         Arc<RwLock<HashMap<String, ConnectionSink>>>,
     ) {
+        test_service_with_routes(Vec::new())
+    }
+
+    fn test_service_with_routes(
+        trunk_routes: Vec<TrunkRoute>,
+    ) -> (
+        Arc<MessageService>,
+        Arc<RwLock<HashMap<String, ConnectionSink>>>,
+    ) {
         let registrar = Arc::new(RegistrarService::new(
             "example.com".to_string(),
             "pw".to_string(),
@@ -500,6 +585,7 @@ mod tests {
             1000,
             2000,
             None,
+            trunk_routes,
         ));
         (svc, writers)
     }
@@ -604,6 +690,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_routes_out_of_range_callee_to_trunk_gateway() {
+        let routes = vec![TrunkRoute {
+            gateway_extension: "1002".to_string(),
+            sim_slot: Some(1),
+            route_prefixes: vec!["+".to_string()],
+        }];
+        let (svc, writers) = test_service_with_routes(routes);
+        let (tx, mut rx) = mpsc::channel(8);
+        writers
+            .write()
+            .unwrap()
+            .insert("1002".to_string(), ConnectionSink::Stream(tx));
+
+        // 客户端自带伪造的 X-VSA-Dial：中继路径必须剥离并改用服务端生成的被叫号码。
+        let msg = build_message("1001", "+8613800138000", "hello gateway").replace(
+            "Content-Type: text/plain\r\n",
+            "Content-Type: text/plain\r\nX-VSA-Dial: 13999999999\r\nX-VSA-SIMSLOT: 9\r\n",
+        );
+        let resp = svc.handle_message(&msg, "1001").await;
+        assert!(String::from_utf8(resp)
+            .unwrap()
+            .starts_with("SIP/2.0 200 OK"));
+
+        let forwarded = rx.try_recv().expect("网关分机应收到中继短信");
+        let fwd = String::from_utf8(forwarded).unwrap();
+        assert!(fwd.starts_with("MESSAGE sip:1002@example.com"));
+        assert!(fwd.contains("X-VSA-Dial: +8613800138000"));
+        assert!(!fwd.contains("13999999999"));
+        assert!(fwd.contains("X-VSA-SIMSLOT: 1"));
+        assert!(!fwd.contains("X-VSA-SIMSLOT: 9"));
+        // From 仍重写为认证主叫，正文保留。
+        assert!(fwd.contains("From: <sip:1001@example.com;transport=tls>;tag=caller-tag"));
+        assert!(fwd.contains("hello gateway"));
+        assert!(svc.offline_messages.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn message_trunk_route_offline_delivery_injects_dial_header() {
+        let routes = vec![TrunkRoute {
+            gateway_extension: "1002".to_string(),
+            sim_slot: None,
+            route_prefixes: vec!["+".to_string()],
+        }];
+        let (svc, writers) = test_service_with_routes(routes);
+        let msg = build_message("1001", "+8613800138000", "offline gateway");
+        let resp = svc.handle_message(&msg, "1001").await;
+        assert!(String::from_utf8(resp)
+            .unwrap()
+            .starts_with("SIP/2.0 200 OK"));
+        {
+            let map = svc.offline_messages.read().unwrap();
+            let queue = map.get("1002").expect("离线消息应暂存在网关分机 1002");
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].dial_number.as_deref(), Some("+8613800138000"));
+            assert_eq!(queue[0].sim_slot, None);
+        }
+
+        let (tx, mut rx) = mpsc::channel(8);
+        writers
+            .write()
+            .unwrap()
+            .insert("1002".to_string(), ConnectionSink::Stream(tx));
+        svc.deliver_offline_messages("1002").await;
+        let forwarded = rx.try_recv().expect("补投应发给网关分机");
+        let fwd = String::from_utf8(forwarded).unwrap();
+        assert!(fwd.starts_with("MESSAGE sip:1002@example.com"));
+        assert!(fwd.contains("X-VSA-Dial: +8613800138000"));
+        assert!(fwd.contains("offline gateway"));
+        assert!(fwd.contains("sip:1001@example.com"));
+    }
+
+    #[tokio::test]
+    async fn message_trunk_route_rejects_loop_and_unmatched_numbers() {
+        let routes = vec![TrunkRoute {
+            gateway_extension: "1001".to_string(),
+            sim_slot: None,
+            route_prefixes: vec!["+".to_string()],
+        }];
+        let (svc, _) = test_service_with_routes(routes);
+        // 主叫就是命中的网关分机：拒绝中继环路。
+        let looped = build_message("1001", "+8613800138000", "loop");
+        let resp = svc.handle_message(&looped, "1001").await;
+        assert!(String::from_utf8(resp)
+            .unwrap()
+            .starts_with("SIP/2.0 480 Temporarily Unavailable"));
+        // 号段外但未命中前缀：保持 404。
+        let unmatched = build_message("1001", "13800138000", "no route");
+        let resp = svc.handle_message(&unmatched, "1001").await;
+        assert!(String::from_utf8(resp)
+            .unwrap()
+            .starts_with("SIP/2.0 404 Not Found"));
+        assert!(svc.offline_messages.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn message_rewrites_forged_from_header() {
         let (svc, writers) = test_service();
         let (tx, mut rx) = mpsc::channel(8);
@@ -698,6 +879,8 @@ mod tests {
                         from_ext: "9999".to_string(),
                         original_request: format!("MESSAGE dummy {}", j),
                         received_at: now,
+                        dial_number: None,
+                        sim_slot: None,
                     })
                     .collect();
                 map.insert(ext, queue);
@@ -858,6 +1041,7 @@ mod tests {
             1000,
             2000,
             Some(server_sock),
+            Vec::new(),
         ));
         let from: SocketAddr = client_sock.local_addr().unwrap();
         let now = SystemTime::now()
@@ -893,6 +1077,8 @@ mod tests {
             from_ext: from.to_string(),
             original_request: body.to_string(),
             received_at,
+            dial_number: None,
+            sim_slot: None,
         }
     }
 

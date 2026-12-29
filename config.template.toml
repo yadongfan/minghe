@@ -125,14 +125,15 @@ max_blocked_ips = 50000
 # ============================================================
 # 不写 [trunk] 段或没有有效路由 = 关闭中继路由，保持纯分机 PBX 行为。
 # 配置后，号段外号码可通过已注册的 Android 语音网关（如 android-voice-sip-agent）
-# 拨到蜂窝网络：
+# 拨到蜂窝网络；INVITE 呼叫与 SIP MESSAGE 短信共用同一路由表：
 #   - 被叫是已注册分机（含网关分机本身）→ 原分机路由，行为不变；
 #   - 被叫在分机号段内但未注册 → 仍返回 404，不会误拨到蜂窝；
-#   - 被叫在分机号段外且命中 route_prefixes → 把 INVITE 转发给 gateway_extension
+#   - 被叫在分机号段外且命中 route_prefixes → 把 INVITE 或 MESSAGE 转发给 gateway_extension
 #     的注册 Contact，并注入 X-VSA-Dial: <被叫号码>；配置 sim_slot 时再注入
-#     X-VSA-SIMSLOT: <卡槽号>，由网关 App 按头拨蜂窝。
+#     X-VSA-SIMSLOT: <卡槽号>，由网关 App 按头拨蜂窝/发短信。
 # 匹配规则：最长前缀优先；route_prefixes 为空数组表示兜底（所有号段外号码都走中继）；
-# 号段外未命中任何前缀 → 404；命中但网关未注册/无可用连接或形成环路 → 480。
+# 号段外未命中任何前缀 → 404；命中但网关未注册/无可用连接或形成环路 → INVITE 返回 480；
+# MESSAGE 在网关离线时暂存到网关分机，注册后补投并重新注入 X-VSA-Dial/X-VSA-SIMSLOT。
 # 注意：gateway_extension 必须是分机号段内、可正常注册的数字分机（如 1602），
 # 网关 App 的 SIP 用户名必须与 gateway_extension 相同。
 #
